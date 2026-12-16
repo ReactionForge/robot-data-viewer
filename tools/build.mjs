@@ -1,4 +1,5 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import './../core.js';
 
 mkdirSync('vendor', { recursive: true });
 const uplot = 'node_modules/uplot/';
@@ -31,13 +32,23 @@ for (const [, name] of html.matchAll(/\bid="([^"]+)"/g)) {
 }
 for (const [, asset] of html.matchAll(/(?:src|href)="([^"#]+\.(?:js|css))"/g)) {
   if (!existsSync(asset)) throw new Error('Missing offline asset: ' + asset);
-  if (asset === 'app.js' || /^workspace(?:-\w+)?\.js$/.test(asset)) {
-    for (const [, name] of readFileSync(asset, 'utf8').matchAll(/\$\('([^']+)'\)/g)) {
+  if (asset === 'app.js' || asset === 'panels.js' || asset === 'core.js') {
+    for (const [, name] of readFileSync(asset, 'utf8').matchAll(/(?<!\$)\$\('([^']+)'\)/g)) {
       if (!ids.has(name)) throw new Error(asset + ' targets undefined element #' + name);
     }
   }
 }
-if (html.includes('workspace-spatial.js') && !existsSync('vendor/three-offline.js')) {
+if (html.includes('panels.js') && !existsSync('vendor/three-offline.js')) {
   throw new Error('Missing lazy-loaded Three.js module');
 }
-console.log('Offline entry point and local assets verified.');
+const strings = globalThis.ViewerStrings || {};
+for (const file of ['index.html', 'app.js', 'panels.js']) {
+  const src = readFileSync(file, 'utf8');
+  for (const [, key] of src.matchAll(/data-(?:i18n|title|placeholder)="([^"]+)"/g)) {
+    if (!strings[key]) throw new Error(file + ' references missing i18n key: ' + key);
+  }
+  for (const [, key] of src.matchAll(/\bt\('([a-zA-Z0-9_]+)'/g)) {
+    if (!strings[key]) throw new Error(file + ' calls t() with missing key: ' + key);
+  }
+}
+console.log('Offline entry point, local assets, and i18n keys verified.');
