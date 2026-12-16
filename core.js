@@ -541,6 +541,1045 @@
     qaBatchMissing: ['未找到帧清单。', 'No manifests found.'], qaBatchOpenEpisode: ['打开 {name}', 'Open {name}']
   };
 
+  /* ── Zero-Dependency MP4 / fMP4 Sample Indexer & WebCodecs Frame Engine ── */
+  const mp4U16 = (b, o) => (b[o] << 8) | b[o + 1];
+  const mp4U32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+  const mp4I32 = (b, o) => (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+  const mp4U64 = (b, o) => mp4U32(b, o) * 4294967296 + mp4U32(b, o + 4);
+  const mp4I64 = (b, o) => mp4I32(b, o) * 4294967296 + mp4U32(b, o + 4);
+  const mp4Tag = (b, o) => String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+
+  function mp4BoxHdr(b, pos, end) {
+    if (pos + 8 > end) return null;
+    let size = mp4U32(b, pos), hlen = 8;
+    const type = mp4Tag(b, pos + 4);
+    if (size === 1) {
+      if (pos + 16 > end) return null;
+      size = mp4U64(b, pos + 8);
+      hlen = 16;
+    } else if (size === 0) size = end - pos;
+    if (size < hlen || pos + size > end) return null;
+    return { type, start: pos, data: pos + hlen, end: pos + size, size };
+  }
+
+  function mp4ForEachBox(b, start, end, fn) {
+    for (let pos = start; pos + 8 <= end;) {
+      const box = mp4BoxHdr(b, pos, end);
+      if (!box) break;
+      fn(box);
+      pos = box.end;
+    }
+  }
+
+  function bitReverse32(v) {
+    let r = 0;
+    for (let i = 0; i < 32; i++) { r = (r << 1) | (v & 1); v >>>= 1; }
+    return r >>> 0;
+  }
+
+  function buildHevcCodec(desc, prefix = 'hvc1') {
+    if (!desc || desc.length < 13) return null;
+    const b1 = desc[1], space = (b1 >>> 6) & 3, tier = (b1 >>> 5) & 1 ? 'H' : 'L', pidc = b1 & 0x1f;
+    const sp = space === 1 ? 'A' : space === 2 ? 'B' : space === 3 ? 'C' : '';
+    const compat = bitReverse32(mp4U32(desc, 2)).toString(16).toUpperCase();
+    let nz = 11;
+    while (nz >= 6 && desc[nz] === 0) nz--;
+    let cons = '';
+    for (let i = 6; i <= nz; i++) cons += '.' + desc[i].toString(16).toUpperCase();
+    return `${prefix}.${sp}${pidc}.${compat}.${tier}${desc[12]}${cons}`;
+  }
+
+  function buildAvcCodec(desc, prefix = 'avc1') {
+    if (!desc || desc.length < 4) return null;
+    const h2 = v => v.toString(16).padStart(2, '0');
+    return `${prefix}.${h2(desc[1])}${h2(desc[2])}${h2(desc[3])}`;
+  }
+
+  function parseMoovVideo(b, start, end) {
+    let mvhdScale = 1000;
+    const trexByTrack = new Map();
+    const traks = [];
+    mp4ForEachBox(b, start, end, box => {
+      if (box.type === 'mvhd') {
+        const ver = b[box.data];
+        if (ver === 0 && box.data + 16 <= box.end) mvhdScale = mp4U32(b, box.data + 12) || 1000;
+        else if (ver === 1 && box.data + 24 <= box.end) mvhdScale = mp4U32(b, box.data + 20) || 1000;
+      } else if (box.type === 'mvex') {
+        mp4ForEachBox(b, box.data, box.end, t => {
+          if (t.type === 'trex' && t.data + 24 <= t.end) {
+            const tid = mp4U32(b, t.data + 4);
+            trexByTrack.set(tid, {
+              sdi: mp4U32(b, t.data + 8), dur: mp4U32(b, t.data + 12),
+              size: mp4U32(b, t.data + 16), flags: mp4U32(b, t.data + 20)
+            });
+          }
+        });
+      } else if (box.type === 'trak') traks.push(box);
+    });
+
+    for (const trak of traks) {
+      let trackId = 0, tkW = 0, tkH = 0, handler = '', timescale = 0;
+      let width = 0, height = 0, codecTag = '', codec = '', description = null;
+      let sttsBox = null, cttsBox = null, stscBox = null, stszBox = null, stcoBox = null, co64Box = null, stssBox = null, elstBox = null;
+
+      mp4ForEachBox(b, trak.data, trak.end, box => {
+        if (box.type === 'tkhd') {
+          const ver = b[box.data];
+          if (ver === 0 && box.data + 84 <= box.end) {
+            trackId = mp4U32(b, box.data + 12);
+            tkW = mp4U32(b, box.data + 76) >>> 16; tkH = mp4U32(b, box.data + 80) >>> 16;
+          } else if (ver === 1 && box.data + 96 <= box.end) {
+            trackId = mp4U32(b, box.data + 20);
+            tkW = mp4U32(b, box.data + 88) >>> 16; tkH = mp4U32(b, box.data + 92) >>> 16;
+          }
+        } else if (box.type === 'edts') {
+          mp4ForEachBox(b, box.data, box.end, e => { if (e.type === 'elst') elstBox = e; });
+        } else if (box.type === 'mdia') {
+          mp4ForEachBox(b, box.data, box.end, m => {
+            if (m.type === 'mdhd') {
+              const ver = b[m.data];
+              if (ver === 0 && m.data + 16 <= m.end) timescale = mp4U32(b, m.data + 12);
+              else if (ver === 1 && m.data + 24 <= m.end) timescale = mp4U32(b, m.data + 20);
+            } else if (m.type === 'hdlr' && m.data + 12 <= m.end) {
+              handler = mp4Tag(b, m.data + 8);
+            } else if (m.type === 'minf') {
+              mp4ForEachBox(b, m.data, m.end, mi => {
+                if (mi.type !== 'stbl') return;
+                mp4ForEachBox(b, mi.data, mi.end, s => {
+                  if (s.type === 'stsd' && s.data + 16 <= s.end) {
+                    const entry = mp4BoxHdr(b, s.data + 8, s.end);
+                    if (entry && entry.start + 86 <= entry.end) {
+                      codecTag = entry.type;
+                      width = mp4U16(b, entry.start + 32);
+                      height = mp4U16(b, entry.start + 34);
+                      mp4ForEachBox(b, entry.start + 86, entry.end, cfg => {
+                        if (cfg.type === 'hvcC') {
+                          description = b.slice(cfg.data, cfg.end);
+                          codec = buildHevcCodec(description, 'hvc1') || '';
+                        } else if (cfg.type === 'avcC') {
+                          description = b.slice(cfg.data, cfg.end);
+                          codec = buildAvcCodec(description, codecTag === 'avc3' ? 'avc3' : 'avc1') || '';
+                        }
+                      });
+                    }
+                  } else if (s.type === 'stts') sttsBox = s;
+                  else if (s.type === 'ctts') cttsBox = s;
+                  else if (s.type === 'stsc') stscBox = s;
+                  else if (s.type === 'stsz') stszBox = s;
+                  else if (s.type === 'stco') stcoBox = s;
+                  else if (s.type === 'co64') co64Box = s;
+                  else if (s.type === 'stss') stssBox = s;
+                });
+              });
+            }
+          });
+        }
+      });
+
+      if (handler !== 'vide' || !timescale) continue;
+      let elstShift = 0;
+      if (elstBox && elstBox.data + 8 <= elstBox.end) {
+        const ver = b[elstBox.data], cnt = mp4U32(b, elstBox.data + 4);
+        let p = elstBox.data + 8, emptyTicks = 0;
+        for (let i = 0; i < cnt; i++) {
+          const step = ver === 1 ? 20 : 12;
+          if (p + step > elstBox.end) break;
+          const segDur = ver === 1 ? mp4U64(b, p) : mp4U32(b, p);
+          const mTime = ver === 1 ? mp4I64(b, p + 8) : mp4I32(b, p + 4);
+          p += step;
+          if (mTime === -1) emptyTicks += Math.round((segDur * timescale) / mvhdScale);
+          else { elstShift = mTime - emptyTicks; break; }
+        }
+      }
+      return {
+        trackId, timescale, width: width || tkW, height: height || tkH,
+        codecTag, codec: codec || codecTag, description: description || new Uint8Array(0),
+        trex: trexByTrack.get(trackId) || { sdi: 1, dur: 0, size: 0, flags: 0 },
+        elstShift, moovBuf: b, sttsBox, cttsBox, stscBox, stszBox, stcoBox, co64Box, stssBox
+      };
+    }
+    return null;
+  }
+
+  function buildTrackIndex(track, moofs) {
+    const scale = track.timescale, shift = track.elstShift || 0;
+    const toUs = ticks => Math.round((ticks * 1e6) / scale);
+    let cap = 256, count = 0;
+    let offsets = new Float64Array(cap), sizes = new Uint32Array(cap);
+    let dtsUs = new Float64Array(cap), ptsUs = new Float64Array(cap);
+    let durationsUs = new Uint32Array(cap), isKey = new Uint8Array(cap);
+    const ensure = need => {
+      if (need <= cap) return;
+      while (cap < need) cap *= 2;
+      const grow = (Ctor, a) => { const n = new Ctor(cap); n.set(a); return n; };
+      offsets = grow(Float64Array, offsets); sizes = grow(Uint32Array, sizes);
+      dtsUs = grow(Float64Array, dtsUs); ptsUs = grow(Float64Array, ptsUs);
+      durationsUs = grow(Uint32Array, durationsUs); isKey = grow(Uint8Array, isKey);
+    };
+
+    // 1) Non-fragmented stbl samples (if any)
+    let decodeTime = 0;
+    if (track.stszBox && track.stszBox.data + 12 <= track.stszBox.end) {
+      const b = track.moovBuf;
+      const defSz = mp4U32(b, track.stszBox.data + 4);
+      const sCnt = mp4U32(b, track.stszBox.data + 8);
+      if (sCnt > 0) {
+        ensure(sCnt);
+        if (defSz) {
+          for (let i = 0; i < sCnt; i++) sizes[i] = defSz;
+        } else {
+          let p = track.stszBox.data + 12;
+          for (let i = 0; i < sCnt && p + 4 <= track.stszBox.end; i++, p += 4) sizes[i] = mp4U32(b, p);
+        }
+        // Chunk offsets (stco / co64)
+        let chunks = null;
+        if (track.stcoBox && track.stcoBox.data + 8 <= track.stcoBox.end) {
+          const n = mp4U32(b, track.stcoBox.data + 4);
+          chunks = new Float64Array(n);
+          for (let i = 0, p = track.stcoBox.data + 8; i < n && p + 4 <= track.stcoBox.end; i++, p += 4) chunks[i] = mp4U32(b, p);
+        } else if (track.co64Box && track.co64Box.data + 8 <= track.co64Box.end) {
+          const n = mp4U32(b, track.co64Box.data + 4);
+          chunks = new Float64Array(n);
+          for (let i = 0, p = track.co64Box.data + 8; i < n && p + 8 <= track.co64Box.end; i++, p += 8) chunks[i] = mp4U64(b, p);
+        }
+        if (chunks && track.stscBox && track.stscBox.data + 8 <= track.stscBox.end) {
+          const scCnt = mp4U32(b, track.stscBox.data + 4);
+          const scFirst = new Uint32Array(scCnt), scSpc = new Uint32Array(scCnt);
+          for (let i = 0, p = track.stscBox.data + 8; i < scCnt && p + 12 <= track.stscBox.end; i++, p += 12) {
+            scFirst[i] = mp4U32(b, p); scSpc[i] = mp4U32(b, p + 4);
+          }
+          let si = 0, run = 0;
+          for (let c = 0; c < chunks.length && si < sCnt; c++) {
+            while (run + 1 < scCnt && c + 1 >= scFirst[run + 1]) run++;
+            const spc = scSpc[run] || 0;
+            let off = chunks[c];
+            for (let k = 0; k < spc && si < sCnt; k++, si++) { offsets[si] = off; off += sizes[si]; }
+          }
+        }
+        // stts (DTS + durations) + optional ctts (tick-exact PTS)
+        const dtsTicks = track.cttsBox ? new Float64Array(sCnt) : null;
+        if (track.sttsBox && track.sttsBox.data + 8 <= track.sttsBox.end) {
+          const eCnt = mp4U32(b, track.sttsBox.data + 4);
+          let si = 0, p = track.sttsBox.data + 8;
+          for (let e = 0; e < eCnt && p + 8 <= track.sttsBox.end && si < sCnt; e++, p += 8) {
+            const n = mp4U32(b, p), d = mp4U32(b, p + 4), dUs = toUs(d);
+            for (let k = 0; k < n && si < sCnt; k++, si++) {
+              if (dtsTicks) dtsTicks[si] = decodeTime;
+              dtsUs[si] = toUs(decodeTime);
+              ptsUs[si] = toUs(decodeTime - shift);
+              durationsUs[si] = dUs;
+              decodeTime += d;
+            }
+          }
+        }
+        if (track.cttsBox && track.cttsBox.data + 8 <= track.cttsBox.end) {
+          const ver = b[track.cttsBox.data], eCnt = mp4U32(b, track.cttsBox.data + 4);
+          let si = 0, p = track.cttsBox.data + 8;
+          for (let e = 0; e < eCnt && p + 8 <= track.cttsBox.end && si < sCnt; e++, p += 8) {
+            const n = mp4U32(b, p);
+            const raw = ver === 1 ? mp4I32(b, p + 4) : mp4U32(b, p + 4);
+            const cto = ver === 0 && raw > 0x7fffffff ? (raw | 0) : raw;
+            for (let k = 0; k < n && si < sCnt; k++, si++) ptsUs[si] = toUs(dtsTicks[si] + cto - shift);
+          }
+        }
+        // stss (sync samples; absent => all sync)
+        if (track.stssBox && track.stssBox.data + 8 <= track.stssBox.end) {
+          const eCnt = mp4U32(b, track.stssBox.data + 4);
+          for (let i = 0, p = track.stssBox.data + 8; i < eCnt && p + 4 <= track.stssBox.end; i++, p += 4) {
+            const idx1 = mp4U32(b, p) - 1;
+            if (idx1 >= 0 && idx1 < sCnt) isKey[idx1] = 1;
+          }
+        } else {
+          isKey.fill(1, 0, sCnt);
+        }
+        count = sCnt;
+      }
+    }
+
+    // 2) Fragmented moof/traf/{tfhd,tfdt,trun} samples
+    for (let m = 0; m < moofs.length; m++) {
+      const { buf: b, offset: moofOffset, start, end } = moofs[m];
+      let prevTrafEnd = moofOffset;
+      mp4ForEachBox(b, start, end, box => {
+        if (box.type !== 'traf') return;
+        let tfhd = null, tfdt = null;
+        const truns = [];
+        mp4ForEachBox(b, box.data, box.end, c => {
+          if (c.type === 'tfhd') tfhd = c;
+          else if (c.type === 'tfdt') tfdt = c;
+          else if (c.type === 'trun') truns.push(c);
+        });
+        if (!tfhd || tfhd.data + 8 > tfhd.end) return;
+        const tfFl = (b[tfhd.data + 1] << 16) | (b[tfhd.data + 2] << 8) | b[tfhd.data + 3];
+        const tid = mp4U32(b, tfhd.data + 4);
+        if (tid !== track.trackId) return;
+        let tp = tfhd.data + 8;
+        let baseDataOff = (tfFl & 0x20000) ? moofOffset : prevTrafEnd;
+        if (tfFl & 0x01) { baseDataOff = mp4U64(b, tp); tp += 8; }
+        if (tfFl & 0x02) tp += 4;
+        const defDur = (tfFl & 0x08) ? (tp += 4, mp4U32(b, tp - 4)) : track.trex.dur;
+        const defSz = (tfFl & 0x10) ? (tp += 4, mp4U32(b, tp - 4)) : track.trex.size;
+        const hasDefFl = !!(tfFl & 0x20);
+        const defFl = hasDefFl ? (tp += 4, mp4U32(b, tp - 4)) : track.trex.flags;
+
+        if (tfdt && tfdt.data + 8 <= tfdt.end) {
+          const ver = b[tfdt.data];
+          decodeTime = ver === 1 && tfdt.data + 12 <= tfdt.end ? mp4U64(b, tfdt.data + 4) : mp4U32(b, tfdt.data + 4);
+        }
+
+        let curOff = baseDataOff;
+        for (let t = 0; t < truns.length; t++) {
+          const tr = truns[t];
+          if (tr.data + 8 > tr.end) continue;
+          const ver = b[tr.data];
+          const trFl = (b[tr.data + 1] << 16) | (b[tr.data + 2] << 8) | b[tr.data + 3];
+          const sCnt = mp4U32(b, tr.data + 4);
+          let p = tr.data + 8;
+          if (trFl & 0x01) { curOff = baseDataOff + mp4I32(b, p); p += 4; }
+          const hasFirstFl = !!(trFl & 0x04);
+          const firstFl = hasFirstFl ? (p += 4, mp4U32(b, p - 4)) : 0;
+          ensure(count + sCnt);
+          const hasDur = !!(trFl & 0x100), hasSz = !!(trFl & 0x200), hasFl = !!(trFl & 0x400), hasCto = !!(trFl & 0x800);
+          for (let i = 0; i < sCnt; i++) {
+            const dur = hasDur ? (p += 4, mp4U32(b, p - 4)) : defDur;
+            const sz = hasSz ? (p += 4, mp4U32(b, p - 4)) : defSz;
+            const sFl = hasFl ? (p += 4, mp4U32(b, p - 4)) : 0;
+            const cto = hasCto ? (p += 4, ver === 0 ? mp4U32(b, p - 4) : mp4I32(b, p - 4)) : 0;
+            const flPresent = (i === 0 && hasFirstFl) || hasFl || hasDefFl || track.trex.flags !== 0;
+            const effFl = (i === 0 && hasFirstFl) ? firstFl : (hasFl ? sFl : defFl);
+            const depOn = (effFl >>> 24) & 3;
+            const nonSync = (effFl >>> 16) & 1;
+            const sync = flPresent ? (depOn === 2 || (nonSync === 0 && depOn !== 1)) : (i === 0);
+            offsets[count] = curOff;
+            sizes[count] = sz;
+            dtsUs[count] = toUs(decodeTime);
+            ptsUs[count] = toUs(decodeTime + cto - shift);
+            durationsUs[count] = toUs(dur);
+            isKey[count] = sync ? 1 : 0;
+            decodeTime += dur;
+            curOff += sz;
+            count++;
+          }
+        }
+        prevTrafEnd = curOff;
+      });
+    }
+
+    if (!count) return null;
+    if (!isKey[0]) isKey[0] = 1;
+    const gopStarts = new Int32Array(count);
+    let lastKey = 0;
+    for (let i = 0; i < count; i++) {
+      if (isKey[i]) lastKey = i;
+      gopStarts[i] = lastKey;
+    }
+    return {
+      codec: track.codec, description: track.description,
+      width: track.width, height: track.height, timescale: scale, count,
+      offsets: offsets.slice(0, count), sizes: sizes.slice(0, count),
+      dtsUs: dtsUs.slice(0, count), ptsUs: ptsUs.slice(0, count),
+      durationsUs: durationsUs.slice(0, count), isKey: isKey.slice(0, count),
+      gopStarts, codecTag: track.codecTag
+    };
+  }
+
+  function parseMp4IndexFromBytes(bytes) {
+    if (!bytes || bytes.byteLength < 16) return null;
+    const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength);
+    let track = null;
+    const moofs = [];
+    mp4ForEachBox(b, 0, b.length, box => {
+      if (box.type === 'moov' && !track) track = parseMoovVideo(b, box.data, box.end);
+      else if (box.type === 'moof') moofs.push({ buf: b, offset: box.start, start: box.data, end: box.end });
+    });
+    return track ? buildTrackIndex(track, moofs) : null;
+  }
+
+  async function parseMp4Index(blob) {
+    if (!blob || typeof blob.slice !== 'function' || !blob.size) return null;
+    const total = blob.size;
+    let track = null, pos = 0, peekPos = -1, peekBuf = null;
+    const moofs = [];
+    while (pos + 8 <= total) {
+      let hdr;
+      if (peekBuf && peekPos === pos && peekBuf.length >= Math.min(16, total - pos)) {
+        hdr = peekBuf;
+      } else {
+        hdr = new Uint8Array(await blob.slice(pos, Math.min(pos + 16, total)).arrayBuffer());
+      }
+      if (hdr.length < 8) break;
+      let size = mp4U32(hdr, 0), hlen = 8;
+      const type = mp4Tag(hdr, 4);
+      if (size === 1) {
+        if (hdr.length < 16) break;
+        size = mp4U64(hdr, 8);
+        hlen = 16;
+      } else if (size === 0) size = total - pos;
+      if (size < hlen || pos + size > total) break;
+
+      if ((type === 'moov' && !track) || type === 'moof') {
+        const readEnd = Math.min(pos + size + 16, total);
+        const chunk = new Uint8Array(await blob.slice(pos, readEnd).arrayBuffer());
+        const boxEnd = Math.min(size, chunk.length);
+        if (type === 'moov') track = parseMoovVideo(chunk, hlen, boxEnd);
+        else moofs.push({ buf: chunk, offset: pos, start: hlen, end: boxEnd });
+        peekPos = pos + size;
+        peekBuf = readEnd > pos + size ? chunk.subarray(size) : null;
+      } else {
+        peekPos = -1; peekBuf = null;
+      }
+      pos += size;
+    }
+    return track ? buildTrackIndex(track, moofs) : null;
+  }
+
+  const CTX_CACHE = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function getCanvas2d(canvas) {
+    if (!canvas || typeof canvas.getContext !== 'function') return null;
+    if (CTX_CACHE) {
+      const hit = CTX_CACHE.get(canvas);
+      if (hit) return hit;
+    }
+    const ctx = canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d');
+    if (ctx && CTX_CACHE) CTX_CACHE.set(canvas, ctx);
+    return ctx;
+  }
+
+  function closeBitmap(bm) {
+    try { if (bm && typeof bm.close === 'function') bm.close(); } catch {}
+  }
+
+  function closeDecoder(dec) {
+    try { if (dec && dec.state !== 'closed') dec.close(); } catch {}
+  }
+
+  function normalizeTargets(canvas, opts) {
+    const out = [];
+    const add = (c, crop, fullRes) => {
+      if (!c) return;
+      out.push({ canvas: c, crop: crop === 'left' || crop === 'right' ? crop : 'full', fullRes: !!fullRes });
+    };
+    if (Array.isArray(opts?.targets)) {
+      for (const t of opts.targets) if (t) add(t.canvas, t.crop, t.fullRes);
+    } else {
+      add(canvas, opts?.crop, opts?.fullRes);
+      if (opts?.mirrorCanvas) add(opts.mirrorCanvas, opts?.mirrorCrop || 'right', opts?.fullRes);
+    }
+    return out;
+  }
+
+  async function readSampleBatch(blob, index, startIdx, endIdx) {
+    const { offsets, sizes } = index;
+    const runs = [];
+    for (let i = startIdx; i <= endIdx; i++) {
+      const off = offsets[i], sz = sizes[i];
+      if (!sz) continue;
+      const last = runs.length ? runs[runs.length - 1] : null;
+      if (last && off >= last.end && off - last.end <= 4096 && (off + sz - last.start) <= 8 * 1024 * 1024) {
+        last.end = off + sz;
+        last.endIdx = i;
+      } else {
+        runs.push({ start: off, end: off + sz, startIdx: i, endIdx: i });
+      }
+    }
+    const bufs = await Promise.all(runs.map(r => blob.slice(r.start, r.end).arrayBuffer().then(ab => new Uint8Array(ab))));
+    const samples = [];
+    for (let r = 0; r < runs.length; r++) {
+      const run = runs[r], buf = bufs[r];
+      for (let i = run.startIdx; i <= run.endIdx; i++) {
+        const rel = offsets[i] - run.start, sz = sizes[i];
+        if (sz > 0 && rel >= 0 && rel + sz <= buf.length) samples.push({ idx: i, data: buf.subarray(rel, rel + sz) });
+      }
+    }
+    return samples;
+  }
+
+  function findGopEnd(index, gopStart) {
+    const { count, gopStarts } = index;
+    let i = gopStart;
+    while (i + 1 < count && gopStarts[i + 1] === gopStart) i++;
+    return i;
+  }
+
+  function codecCandidates(index) {
+    const base = index.codec || index.codecTag;
+    const list = [];
+    if (index.codecTag === 'hev1' || index.codecTag === 'hvc1') {
+      const rest = base.startsWith('hvc1.') || base.startsWith('hev1.') ? base.slice(4) : '';
+      const first = index.codecTag + rest;
+      const second = (index.codecTag === 'hev1' ? 'hvc1' : 'hev1') + rest;
+      list.push(first);
+      if (second !== first) list.push(second);
+    } else if (base) {
+      list.push(base);
+    }
+    return list;
+  }
+
+  function flushWithTimeout(dec, ms) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const tm = setTimeout(() => {
+        if (!settled) { settled = true; reject(new Error('VideoDecoder flush timeout')); }
+      }, ms);
+      dec.flush().then(
+        () => { if (!settled) { settled = true; clearTimeout(tm); resolve(); } },
+        err => { if (!settled) { settled = true; clearTimeout(tm); reject(err); } }
+      );
+    });
+  }
+
+  function createController() {
+    const channels = new Map();
+    const MAX_GOP_FRAMES = 96;
+    let renderGen = 0, prefetchGen = 0, cancelGen = 0, lruTick = 0, disposed = false;
+    let prefetchRunning = false, prefetchTag = '', activePrefetchDec = null;
+
+    function cacheDims(ch) {
+      const w = ch.index.width || 640, h = ch.index.height || 360;
+      const defMax = w > 1920 ? 1280 : w > 960 ? 960 : w;
+      const maxW = ch.maxDecodeWidth && ch.maxDecodeWidth > 0 ? Math.min(w, ch.maxDecodeWidth, defMax) : defMax;
+      if (w <= maxW) return { w, h };
+      const cw = Math.max(2, (maxW & ~1));
+      const chH = Math.max(2, (Math.round((h * cw) / w) & ~1));
+      return { w: cw, h: chH };
+    }
+
+    function drawSource(ch, source, srcW, srcH) {
+      if (!ch.targets.length || !source || !srcW || !srcH) return false;
+      const nativeW = ch.index.width || srcW, nativeH = ch.index.height || srcH;
+      const { w: baseW, h: baseH } = cacheDims(ch);
+      let drew = false;
+      for (let i = 0; i < ch.targets.length; i++) {
+        const t = ch.targets[i], canvas = t.canvas;
+        const ctx = getCanvas2d(canvas);
+        if (!ctx) continue;
+        const halfSrc = srcW >>> 1;
+        const sx = t.crop === 'right' ? halfSrc : 0;
+        const sw = t.crop === 'full' ? srcW : (t.crop === 'right' ? srcW - halfSrc : halfSrc);
+        const refW = t.fullRes ? nativeW : baseW, refH = t.fullRes ? nativeH : baseH;
+        const dstW = t.crop === 'full' ? refW : Math.max(2, refW >>> 1);
+        const dstH = refH;
+        if (canvas.width !== dstW) canvas.width = dstW;
+        if (canvas.height !== dstH) canvas.height = dstH;
+        ctx.drawImage(source, sx, 0, sw, srcH, 0, 0, dstW, dstH);
+        drew = true;
+      }
+      return drew;
+    }
+
+    function evictGops(ch, keepA, keepB = -1) {
+      while (ch.gopCache.size > ch.maxCachedGops) {
+        let victimKey = -1, oldest = Infinity;
+        for (const [gk, entry] of ch.gopCache) {
+          if (gk === keepA || gk === keepB) continue;
+          if (entry.lastUsed < oldest) { oldest = entry.lastUsed; victimKey = gk; }
+        }
+        if (victimKey === -1) break;
+        const v = ch.gopCache.get(victimKey);
+        ch.gopCache.delete(victimKey);
+        if (v) for (const bm of v.frames.values()) closeBitmap(bm);
+      }
+    }
+
+    function storeFrameBitmap(ch, gopStart, sampleIdx, vf, keepGop = -1, scratchHolder = null) {
+      if (typeof OffscreenCanvas === 'undefined') return;
+      const { w, h } = cacheDims(ch);
+      const sh = scratchHolder || ch;
+      if (!sh.scratch || sh.scratchW !== w || sh.scratchH !== h) {
+        sh.scratch = new OffscreenCanvas(w, h);
+        sh.scratchCtx = sh.scratch.getContext('2d', { alpha: false }) || sh.scratch.getContext('2d');
+        sh.scratchW = w; sh.scratchH = h;
+      }
+      if (!sh.scratchCtx) return;
+      try {
+        sh.scratchCtx.drawImage(vf, 0, 0, w, h);
+        const bm = sh.scratch.transferToImageBitmap();
+        let entry = ch.gopCache.get(gopStart);
+        if (!entry) {
+          entry = { gopStart, frames: new Map(), lastUsed: ++lruTick };
+          ch.gopCache.set(gopStart, entry);
+          evictGops(ch, gopStart, keepGop);
+        } else {
+          entry.lastUsed = ++lruTick;
+        }
+        const prev = entry.frames.get(sampleIdx);
+        if (prev) closeBitmap(prev);
+        entry.frames.set(sampleIdx, bm);
+        if (entry.frames.size > MAX_GOP_FRAMES) {
+          let farKey = -1, farDist = -1;
+          for (const k of entry.frames.keys()) {
+            const d = Math.abs(k - sampleIdx);
+            if (d > farDist) { farDist = d; farKey = k; }
+          }
+          if (farKey !== -1 && farKey !== sampleIdx) {
+            closeBitmap(entry.frames.get(farKey));
+            entry.frames.delete(farKey);
+          }
+        }
+      } catch {}
+    }
+
+    function disposeChannel(ch) {
+      if (!ch) return;
+      ch.disposed = true;
+      resetChannelDecoder(ch);
+      for (const entry of ch.gopCache.values()) {
+        for (const bm of entry.frames.values()) closeBitmap(bm);
+      }
+      ch.gopCache.clear();
+      ch.scratch = null; ch.scratchCtx = null;
+    }
+
+    function resetChannelDecoder(ch) {
+      ch.streamSeq++;
+      closeDecoder(ch.decoder);
+      ch.decoder = null;
+      ch.configured = false;
+      ch.streamGop = -1;
+      ch.lastFedIdx = -1;
+      ch.maxEmittedIdx = -1;
+      ch.outCursor = 0;
+      ch.ptsMap.clear();
+      ch.streamErr = null;
+      if (ch.wantedResolve) { const fn = ch.wantedResolve; ch.wantedResolve = null; fn(); }
+    }
+
+    function pushChannelPts(ch, ts, si) {
+      const ex = ch.ptsMap.get(ts);
+      if (ex === undefined) ch.ptsMap.set(ts, si);
+      else if (Array.isArray(ex)) ex.push(si);
+      else ch.ptsMap.set(ts, [ex, si]);
+    }
+
+    function popChannelPts(ch, ts) {
+      const ex = ch.ptsMap.get(ts);
+      if (ex === undefined) return -1;
+      if (Array.isArray(ex)) {
+        const v = ex.shift();
+        if (!ex.length) ch.ptsMap.delete(ts);
+        return v;
+      }
+      ch.ptsMap.delete(ts);
+      return ex;
+    }
+
+    function ensureStreamDecoder(ch) {
+      if (ch.decoder && ch.decoder.state === 'configured') return;
+      resetChannelDecoder(ch);
+      const mySeq = ch.streamSeq;
+      const myCancel = cancelGen;
+      const idx = ch.index;
+      const dec = new VideoDecoder({
+        output: vf => {
+          try {
+            if (ch.disposed || disposed || ch.decoder !== dec || ch.streamSeq !== mySeq || cancelGen !== myCancel) return;
+            let si = popChannelPts(ch, vf.timestamp);
+            if (si < 0) si = Math.min(idx.count - 1, ch.outCursor);
+            ch.outCursor = si + 1;
+            if (si > ch.maxEmittedIdx) ch.maxEmittedIdx = si;
+            ch.lastOutAt = Date.now();
+            if (si === ch.wantedIdx && ch.wantedGen === renderGen && !ch.wantedDrawn) {
+              const w = vf.displayWidth || vf.codedWidth || idx.width;
+              const h = vf.displayHeight || vf.codedHeight || idx.height;
+              ch.wantedDrawn = drawSource(ch, vf, w, h) || !ch.targets.length;
+              if (ch.wantedResolve) { const fn = ch.wantedResolve; ch.wantedResolve = null; fn(); }
+            }
+            storeFrameBitmap(ch, idx.gopStarts[si], si, vf);
+          } finally {
+            vf.close();
+          }
+        },
+        error: err => {
+          if (ch.decoder === dec && ch.streamSeq === mySeq) {
+            ch.streamErr = err || new Error('VideoDecoder error');
+            if (ch.wantedResolve) { const fn = ch.wantedResolve; ch.wantedResolve = null; fn(); }
+          }
+        }
+      });
+      ch.decoder = dec;
+      dec.configure(ch.codecConfig);
+      ch.configured = true;
+    }
+
+    async function feedChunks(ch, startIdx, endIdx, gopStart, gen) {
+      if (endIdx < startIdx) return true;
+      const idx = ch.index;
+      const samples = await readSampleBatch(ch.blob, idx, startIdx, endIdx);
+      if (ch.disposed || disposed || gen !== renderGen || !ch.decoder || ch.decoder.state !== 'configured') return false;
+      for (let i = 0; i < samples.length; i++) {
+        if (ch.streamErr || ch.disposed || disposed || gen !== renderGen) return false;
+        const s = samples[i], ts = idx.ptsUs[s.idx];
+        pushChannelPts(ch, ts, s.idx);
+        ch.decoder.decode(new EncodedVideoChunk({
+          type: (s.idx === gopStart || idx.isKey[s.idx]) ? 'key' : 'delta',
+          timestamp: ts,
+          duration: idx.durationsUs[s.idx] || 0,
+          data: s.data
+        }));
+      }
+      ch.lastFedIdx = endIdx;
+      return true;
+    }
+
+    async function waitForTarget(ch, targetIdx, gopStart, gen, idleMs) {
+      if (ch.wantedDrawn || ch.streamErr || ch.disposed || disposed || gen !== renderGen) return;
+      const cached = ch.gopCache.get(gopStart)?.frames.get(targetIdx);
+      if (cached) {
+        ch.wantedDrawn = drawSource(ch, cached, cached.width, cached.height) || !ch.targets.length;
+        return;
+      }
+      await new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearInterval(timer);
+          if (ch.wantedResolve === finish) ch.wantedResolve = null;
+          resolve();
+        };
+        ch.wantedResolve = finish;
+        const startAt = Date.now();
+        ch.lastOutAt = startAt;
+        const timer = setInterval(() => {
+          if (done || ch.wantedDrawn || ch.streamErr || ch.disposed || disposed || gen !== renderGen) { finish(); return; }
+          const now = Date.now();
+          const q = ch.decoder && ch.decoder.state === 'configured' ? ch.decoder.decodeQueueSize : 0;
+          if ((q === 0 && now - ch.lastOutAt >= idleMs) || now - startAt >= 1200) finish();
+        }, 6);
+      });
+    }
+
+    async function decodeStream(ch, targetIdx, gen) {
+      const idx = ch.index;
+      const gopStart = idx.gopStarts[targetIdx];
+      const gopEnd = findGopEnd(idx, gopStart);
+
+      // Check if existing warm decoder can stream forward without reset/rewind
+      const canWarm = !!(
+        ch.decoder && ch.configured && ch.decoder.state === 'configured' &&
+        !ch.streamErr && ch.streamGop === gopStart &&
+        ch.lastFedIdx >= gopStart && targetIdx > ch.maxEmittedIdx &&
+        targetIdx <= ch.lastFedIdx + 12
+      );
+
+      if (!canWarm) {
+        // If previous GOP left unflushed frames in decoder, reset to avoid cross-GOP bleed;
+        // if decoder is clean (after flush), reuse it to avoid DXVA session teardown!
+        if (ch.lastFedIdx !== -1 || !ch.decoder || ch.decoder.state !== 'configured' || ch.streamErr) {
+          resetChannelDecoder(ch);
+        }
+        ensureStreamDecoder(ch);
+        ch.streamGop = gopStart;
+        ch.lastFedIdx = gopStart - 1;
+        ch.maxEmittedIdx = gopStart - 1;
+        ch.outCursor = gopStart;
+        ch.ptsMap.clear();
+        ch.streamErr = null;
+      }
+
+      ch.wantedIdx = targetIdx;
+      ch.wantedGen = gen;
+      ch.wantedDrawn = false;
+
+      // Feed up to targetIdx + lookahead so DXVA/MF 1-4 frame pipeline emits targetIdx WITHOUT flush()!
+      const feedStart = ch.lastFedIdx + 1;
+      const feedEnd = Math.min(gopEnd, Math.max(ch.lastFedIdx, targetIdx + ch.lookahead));
+      const fedOk = await feedChunks(ch, feedStart, feedEnd, gopStart, gen);
+      if (!fedOk) {
+        if (ch.streamErr) { const e = ch.streamErr; resetChannelDecoder(ch); throw e; }
+        return false;
+      }
+
+      // Wait briefly for targetIdx to emit (longer if cold-feeding many frames, short at gopEnd)
+      const idleMs = ch.lastFedIdx >= gopEnd ? 22 : 65;
+      await waitForTarget(ch, targetIdx, gopStart, gen, idleMs);
+
+      // Adaptive lookahead: if decoder buffers >4 frames (e.g. deep B-frame pyramid), bump lookahead to 8 once
+      if (!ch.wantedDrawn && !ch.streamErr && !ch.disposed && !disposed && gen === renderGen && ch.lastFedIdx < gopEnd && ch.lookahead < 8) {
+        ch.lookahead = 8;
+        const moreEnd = Math.min(gopEnd, targetIdx + ch.lookahead);
+        if (moreEnd > ch.lastFedIdx) {
+          await feedChunks(ch, ch.lastFedIdx + 1, moreEnd, gopStart, gen);
+          await waitForTarget(ch, targetIdx, gopStart, gen, 65);
+        }
+      }
+
+      // Fallback flush only at gopEnd or if decoder still holds targetIdx buffered
+      if (!ch.wantedDrawn && !ch.streamErr && !ch.disposed && !disposed && gen === renderGen && ch.decoder && ch.decoder.state === 'configured') {
+        try { await flushWithTimeout(ch.decoder, 1500); }
+        catch (e) { ch.streamErr = e; }
+        ch.streamGop = -1;
+        ch.lastFedIdx = -1;
+        ch.maxEmittedIdx = -1;
+        ch.ptsMap.clear();
+      }
+
+      if (ch.streamErr) {
+        const e = ch.streamErr;
+        resetChannelDecoder(ch);
+        throw e;
+      }
+      if (!ch.wantedDrawn && gen === renderGen && !ch.disposed && !disposed) {
+        const bm = ch.gopCache.get(gopStart)?.frames.get(targetIdx);
+        if (bm) ch.wantedDrawn = drawSource(ch, bm, bm.width, bm.height) || !ch.targets.length;
+      }
+      return ch.wantedDrawn;
+    }
+
+    async function renderChannel(ch, rawIdx, gen, opts) {
+      if (!ch || !ch.ready || ch.disposed || disposed) return false;
+      const idx = ch.index;
+      const targetIdx = clamp(Math.round(rawIdx), 0, idx.count - 1);
+      const gopStart = idx.gopStarts[targetIdx];
+      const wantFullNative = !!(opts?.fullRes && ch.targets.some(t => t.fullRes) && cacheDims(ch).w < idx.width);
+
+      // Fast path: GOP ImageBitmap cache hit (<0.5ms)
+      if (!wantFullNative) {
+        const entry = ch.gopCache.get(gopStart);
+        const bm = entry?.frames.get(targetIdx);
+        if (bm) {
+          if (gen !== renderGen || ch.disposed || disposed) return false;
+          entry.lastUsed = ++lruTick;
+          return drawSource(ch, bm, bm.width, bm.height) || !ch.targets.length;
+        }
+      }
+
+      const run = async () => {
+        if (gen !== renderGen || ch.disposed || disposed) return false;
+        if (!wantFullNative) {
+          const entry = ch.gopCache.get(gopStart);
+          const bm = entry?.frames.get(targetIdx);
+          if (bm) {
+            entry.lastUsed = ++lruTick;
+            return drawSource(ch, bm, bm.width, bm.height) || !ch.targets.length;
+          }
+        }
+        try {
+          return await decodeStream(ch, targetIdx, gen);
+        } catch {
+          if (gen !== renderGen || ch.disposed || disposed) return false;
+          resetChannelDecoder(ch);
+          try { return await decodeStream(ch, targetIdx, gen); }
+          catch { resetChannelDecoder(ch); return false; }
+        }
+      };
+
+      const prev = ch.busy || Promise.resolve();
+      const next = prev.then(run, run);
+      ch.busy = next.catch(() => {});
+      return next;
+    }
+
+    async function attach(key, blob, canvas, opts = {}) {
+      if (disposed || !key) return false;
+      const old = channels.get(key);
+      if (old) { disposeChannel(old); channels.delete(key); }
+      const ch = {
+        key, blob, index: null, codecConfig: null, ready: false,
+        targets: normalizeTargets(canvas, opts),
+        maxDecodeWidth: positive(opts?.maxDecodeWidth),
+        decoder: null, configured: false, streamSeq: 0,
+        streamGop: -1, lastFedIdx: -1, maxEmittedIdx: -1, outCursor: 0, lookahead: 4,
+        ptsMap: new Map(), streamErr: null, lastOutAt: 0,
+        wantedIdx: -1, wantedGen: -1, wantedDrawn: false, wantedResolve: null,
+        gopCache: new Map(), maxCachedGops: 2,
+        scratch: null, scratchCtx: null, scratchW: 0, scratchH: 0,
+        busy: null, disposed: false
+      };
+      channels.set(key, ch);
+      if (!blob || typeof VideoDecoder === 'undefined') return false;
+      try {
+        const index = await parseMp4Index(blob);
+        if (ch.disposed || disposed || !index || !index.count) return false;
+        ch.index = index;
+        const cands = codecCandidates(index);
+        let supportedCfg = null;
+        for (const hw of ['prefer-hardware', 'no-preference']) {
+          for (const codec of cands) {
+            const cfg = {
+              codec, codedWidth: index.width, codedHeight: index.height,
+              hardwareAcceleration: hw, optimizeForLatency: true
+            };
+            if (index.description && index.description.byteLength) cfg.description = index.description;
+            try {
+              const res = await VideoDecoder.isConfigSupported(cfg);
+              if (res && res.supported) { supportedCfg = res.config || cfg; break; }
+            } catch {}
+          }
+          if (supportedCfg) break;
+        }
+        if (ch.disposed || disposed || !supportedCfg) return false;
+        ch.codecConfig = supportedCfg;
+        ch.ready = true;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function setTargets(key, targets) {
+      const ch = channels.get(key);
+      if (!ch) return;
+      ch.targets = normalizeTargets(null, { targets: Array.isArray(targets) ? targets : [] });
+    }
+
+    function isReady(key) {
+      if (key != null) return !!channels.get(key)?.ready;
+      for (const ch of channels.values()) if (ch.ready) return true;
+      return false;
+    }
+
+    function getTrackInfo(key) {
+      const idx = channels.get(key)?.index;
+      return idx ? { count: idx.count, ptsUs: idx.ptsUs, gopStarts: idx.gopStarts, codec: idx.codec, width: idx.width, height: idx.height } : null;
+    }
+
+    async function renderFrames(frameIndexByKey, opts = {}) {
+      if (disposed || !frameIndexByKey) return { rendered: 0, total: 0, exact: false };
+      const gen = ++renderGen;
+      const entries = [];
+      let anyMiss = false;
+      for (const k in frameIndexByKey) {
+        const ch = channels.get(k);
+        if (!ch || !ch.ready) continue;
+        const rawIdx = frameIndexByKey[k];
+        const targetIdx = clamp(Math.round(rawIdx), 0, ch.index.count - 1);
+        const gopStart = ch.index.gopStarts[targetIdx];
+        const wantFull = !!(opts?.fullRes && ch.targets.some(t => t.fullRes) && cacheDims(ch).w < ch.index.width);
+        if (wantFull || !ch.gopCache.get(gopStart)?.frames.has(targetIdx)) anyMiss = true;
+        entries.push([ch, rawIdx]);
+      }
+      if (!entries.length) return { rendered: 0, total: 0, exact: false };
+      if (anyMiss) {
+        prefetchGen++;
+        prefetchRunning = false;
+        prefetchTag = '';
+        if (activePrefetchDec) { closeDecoder(activePrefetchDec); activePrefetchDec = null; }
+      }
+      const res = await Promise.all(entries.map(([ch, rawIdx]) => renderChannel(ch, rawIdx, gen, opts)));
+      const rendered = res.reduce((n, ok) => n + (ok ? 1 : 0), 0);
+      const aborted = gen !== renderGen;
+      return { rendered, total: entries.length, exact: !aborted && rendered === entries.length, aborted };
+    }
+
+    async function prefetchAdjacentGop(frameIndexByKey, dir = -1) {
+      // Forward stepping uses warm streaming lookahead (5 chunks across GOP boundary), so
+      // background 60-frame prefetch is only needed for backward (dir < 0) GOP crossings!
+      if (dir >= 0 || disposed || !frameIndexByKey || typeof OffscreenCanvas === 'undefined' || typeof VideoDecoder === 'undefined') return;
+      const plan = [];
+      let tag = '-:';
+      for (const k in frameIndexByKey) {
+        const ch = channels.get(k);
+        if (!ch || !ch.ready || ch.disposed) continue;
+        const idx = ch.index;
+        const curIdx = clamp(Math.round(frameIndexByKey[k]), 0, idx.count - 1);
+        const curGop = idx.gopStarts[curIdx];
+        if (curGop <= 0) continue;
+        const adjEnd = curGop - 1;
+        const adjStart = idx.gopStarts[adjEnd];
+        const cappedEnd = adjEnd - adjStart + 1 > MAX_GOP_FRAMES ? adjStart + MAX_GOP_FRAMES - 1 : adjEnd;
+        const existing = ch.gopCache.get(adjStart);
+        if (existing && existing.frames.has(cappedEnd) && existing.frames.has(adjStart)) continue;
+        tag += k + '=' + adjStart + ';';
+        plan.push({ ch, idx, curGop, adjStart, adjEnd: cappedEnd });
+      }
+      if (!plan.length) return;
+      if (prefetchRunning && prefetchTag === tag) return;
+
+      const pGen = ++prefetchGen;
+      prefetchRunning = true;
+      prefetchTag = tag;
+      const localScratch = { scratch: null, scratchCtx: null, scratchW: 0, scratchH: 0 };
+      try {
+        for (let p = 0; p < plan.length; p++) {
+          if (disposed || prefetchGen !== pGen) return;
+          const { ch, idx, curGop, adjStart, adjEnd } = plan[p];
+          if (ch.disposed) continue;
+          const existing = ch.gopCache.get(adjStart);
+          if (existing && existing.frames.has(adjEnd) && existing.frames.has(adjStart)) continue;
+          const curEntry = ch.gopCache.get(curGop);
+          if (curEntry) curEntry.lastUsed = ++lruTick;
+
+          let dec = null;
+          try {
+            const samples = await readSampleBatch(ch.blob, idx, adjStart, adjEnd);
+            if (disposed || ch.disposed || prefetchGen !== pGen || !samples.length) return;
+            const ptsMap = new Map();
+            let cursor = adjStart;
+            dec = new VideoDecoder({
+              output: vf => {
+                let si = ptsMap.get(vf.timestamp);
+                if (Array.isArray(si)) { const v = si.shift(); if (!si.length) ptsMap.delete(vf.timestamp); si = v; }
+                else if (si !== undefined) ptsMap.delete(vf.timestamp);
+                else si = Math.min(adjEnd, cursor);
+                cursor = si + 1;
+                try {
+                  if (!disposed && !ch.disposed && prefetchGen === pGen) {
+                    storeFrameBitmap(ch, adjStart, si, vf, curGop, localScratch);
+                  }
+                } finally {
+                  vf.close();
+                }
+              },
+              error: () => {}
+            });
+            activePrefetchDec = dec;
+            dec.configure(ch.codecConfig);
+            for (let i = 0; i < samples.length; i++) {
+              if (disposed || ch.disposed || prefetchGen !== pGen) break;
+              const s = samples[i], ts = idx.ptsUs[s.idx];
+              const ex = ptsMap.get(ts);
+              if (ex === undefined) ptsMap.set(ts, s.idx);
+              else if (Array.isArray(ex)) ex.push(s.idx);
+              else ptsMap.set(ts, [ex, s.idx]);
+              dec.decode(new EncodedVideoChunk({
+                type: (s.idx === adjStart || idx.isKey[s.idx]) ? 'key' : 'delta',
+                timestamp: ts,
+                duration: idx.durationsUs[s.idx] || 0,
+                data: s.data
+              }));
+            }
+            if (!disposed && !ch.disposed && prefetchGen === pGen) {
+              await flushWithTimeout(dec, 1500);
+            }
+          } catch {} finally {
+            if (activePrefetchDec === dec) activePrefetchDec = null;
+            closeDecoder(dec);
+          }
+          await new Promise(r => setTimeout(r, 0));
+        }
+      } finally {
+        if (prefetchGen === pGen) { prefetchRunning = false; prefetchTag = ''; }
+        localScratch.scratch = null; localScratch.scratchCtx = null;
+      }
+    }
+
+    function cancelWork() {
+      cancelGen++;
+      renderGen++;
+      prefetchGen++;
+      prefetchRunning = false;
+      prefetchTag = '';
+      if (activePrefetchDec) { closeDecoder(activePrefetchDec); activePrefetchDec = null; }
+      for (const ch of channels.values()) resetChannelDecoder(ch);
+    }
+
+    function resetDecoders() {
+      cancelWork();
+    }
+
+    function dispose() {
+      disposed = true;
+      cancelWork();
+      for (const ch of channels.values()) disposeChannel(ch);
+      channels.clear();
+    }
+
+    return { attach, setTargets, isReady, getTrackInfo, renderFrames, prefetchAdjacentGop, cancelWork, resetDecoders, dispose };
+  }
+
+  global.ViewerFrameEngine = { parseMp4IndexFromBytes, parseMp4Index, createController };
   global.ViewerStrings = ViewerStrings;
   global.TarReader = { readTar };
   global.RecordingAnalysis = { parseCsv, readTiming, readSignals, alignChannels, lowerBound, csvText, positive };

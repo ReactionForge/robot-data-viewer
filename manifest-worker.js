@@ -171,12 +171,12 @@
       if (!sumOnly) { addCol(core, 'rawStart', ByteIdx); addCol(core, 'rawEnd', ByteIdx); }
 
       const cameraKeys = [], camSeen = own(), camPresent = own();
-      const camOffsetMs = own(), camPtsSec = own(), camPtsOrigin = own(), camPtsFirst = own();
+      const camOffsetMs = own(), camPtsSec = own(), camPtsOrigin = own(), camPtsFirst = own(), camVideoFrameIdx = own();
       const camSeq = own(), camSeqValid = own(), camSyntheticMask = own();
       const ensureCam = k => {
         if (camSeen[k]) return; camSeen[k] = 1; camPresent[k] = 0; cameraKeys.push(k);
         addCol(camSeq, k, Int32Array, EMPTY); addCol(camSeqValid, k, Uint8Array); addCol(camSyntheticMask, k, Uint8Array);
-        if (!sumOnly) { addCol(camOffsetMs, k, Float64Array, NaN); addCol(camPtsSec, k, Float64Array, NaN); camPtsOrigin[k] = camPtsFirst[k] = NaN; }
+        if (!sumOnly) { addCol(camOffsetMs, k, Float64Array, NaN); addCol(camPtsSec, k, Float64Array, NaN); addCol(camVideoFrameIdx, k, Int32Array, -1); camPtsOrigin[k] = camPtsFirst[k] = NaN; }
       };
 
       const grippers = { umi_left: own(), umi_right: own() };
@@ -240,7 +240,9 @@
             }
             if (!sumOnly) {
               const cp = finite(cam.pts_us) / 1e6; camPtsSec[k][i] = cp;
-              if (Number.isFinite(cp)) { if (finite(cam.video_frame_index) === 0) camPtsOrigin[k] = cp; if (!Number.isFinite(camPtsFirst[k])) camPtsFirst[k] = cp; }
+              const vfi = finite(cam.video_frame_index);
+              if (Number.isInteger(vfi) && vfi >= 0 && vfi <= 0x7fffffff) camVideoFrameIdx[k][i] = vfi;
+              if (Number.isFinite(cp)) { if (vfi === 0) camPtsOrigin[k] = cp; if (!Number.isFinite(camPtsFirst[k])) camPtsFirst[k] = cp; }
             }
             const seq = finite(cam.sequence);
             if (Number.isInteger(seq) && seq >= 0 && seq <= 0xffffffff) { camSeq[k][i] = seq | 0; camSeqValid[k][i] = 1; }
@@ -387,7 +389,7 @@
       }
       return {
         summary, dataset: {
-          cameraKeys, activeCameraKeys: activeCameraKeys.length ? activeCameraKeys : cameraKeys, camPresent, timeSec, frameIndex, rawSpanMs, camOffsetMs, camPtsSec, camPtsOrigin, camSeq, camDeltaSeq, expectedSeqStep,
+          cameraKeys, activeCameraKeys: activeCameraKeys.length ? activeCameraKeys : cameraKeys, camPresent, timeSec, frameIndex, rawSpanMs, camOffsetMs, camPtsSec, camPtsOrigin, camVideoFrameIdx, camSeq, camDeltaSeq, expectedSeqStep,
           camSyntheticMask, camSeqValid, camDeltaValid, camJumpMask, grippers, imu, pose, poseValidMask,
           poseTrace: { left: trajectory(mL, pL, gL), right: trajectory(mR, pR, gR) },
           poseGaps: { left: poseLeftEnabled ? gapRanges(mL, timeSec, duration) : [], right: poseRightEnabled ? gapRanges(mR, timeSec, duration) : [] },
