@@ -5,7 +5,8 @@
   "scripts": {
     "typecheck": "node tools/check.mjs && node --test tests/manifest.test.mjs",
     "build": "node tools/build.mjs",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "bench": "node tools/bench.mjs"
   },
   "dependencies": {
     "three": "0.183.2",

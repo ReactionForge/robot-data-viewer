@@ -1,0 +1,549 @@
+/* NeoteAI offline viewer core: 3588 domain model, PAX TAR reader, fast CSV engine, worker pool, clock bus, i18n. */
+(function (global) {
+  'use strict';
+
+  const ROLES = [
+    { role: 'ego.camera', channel: 'third_view', slot: 6, group: 'main', arm: 0, label: 'overview' },
+    { role: 'left_umi.fisheye', channel: 'left_wrist_view', slot: 2, group: 'main', arm: 1, label: 'wristLeft' },
+    { role: 'left_umi.left_tactile', channel: 'left_wrist_left_tactile', slot: 0, group: 'tactile', arm: 1, label: 'tactileLL' },
+    { role: 'left_umi.right_tactile', channel: 'left_wrist_right_tactile', slot: 1, group: 'tactile', arm: 1, label: 'tactileLR' },
+    { role: 'right_umi.fisheye', channel: 'right_wrist_view', slot: 5, group: 'main', arm: 2, label: 'wristRight' },
+    { role: 'right_umi.left_tactile', channel: 'right_wrist_left_tactile', slot: 3, group: 'tactile', arm: 2, label: 'tactileRL' },
+    { role: 'right_umi.right_tactile', channel: 'right_wrist_right_tactile', slot: 4, group: 'tactile', arm: 2, label: 'tactileRR' }
+  ];
+  const ROLE_MAP = Object.create(null);
+  ROLES.forEach((s, i) => { s.order = i; ROLE_MAP[s.role] = ROLE_MAP[s.channel] = ROLE_MAP[s.role.replace(/\./g, '_')] = s; });
+  ROLE_MAP.ego_camera = ROLE_MAP['ego.camera'];
+
+  function resolveRole(name) {
+    const bare = String(name || '').replace(/^observation\.image\./i, '');
+    if (ROLE_MAP[bare]) return ROLE_MAP[bare];
+    const norm = bare.replace(/[._-]/g, '').toLowerCase();
+    return ROLES.find(r => r.role.replace(/\./g, '') === norm || r.channel.replace(/_/g, '') === norm) || null;
+  }
+  const isOverviewKey = k => { const s = resolveRole(k); return s ? s.arm === 0 : !/(left|right)[_.]?(umi|wrist)/i.test(k) && /^(third_view)$|ego|fisheye|overview/i.test(k); };
+  const isStereoSize = (w, h) => !!w && !!h && (Math.abs(w / h - 32 / 9) <= 0.4 || Math.abs(w / h - 8 / 3) <= 0.2);
+
+  /* ── Helpers ───────────────────────────────────────────────────────────── */
+  const $ = id => document.getElementById(id);
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+  const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+  const positive = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
+  const safeFile = s => String(s || 'episode').replace(/\.tar$/i, '').replace(/[<>:"/\\|?*]/g, '_');
+  const storeGet = (k, fb) => { try { const v = localStorage.getItem(k); return v == null ? fb : v; } catch { return fb; } };
+  const storeSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+  const storeJson = (k, fb) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fb; } catch { return fb; } };
+  const storeSaveJson = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+  function el(tag, props, ...kids) {
+    const n = document.createElement(tag);
+    if (props) for (const k in props) {
+      const v = props[k]; if (v == null) continue;
+      if (k === 'class') n.className = v; else if (k === 'text') n.textContent = v; else if (k === 'html') n.innerHTML = v;
+      else if (k === 'on') for (const ev in v) n.addEventListener(ev, v[ev]);
+      else if (k === 'dataset') Object.assign(n.dataset, v);
+      else if (k === 'attrs') for (const a in v) n.setAttribute(a, v[a]);
+      else n[k] = v;
+    }
+    for (const c of kids) if (c != null && c !== false) n.append(c);
+    return n;
+  }
+  function safeBigIntDiff(a, b) {
+    if (a == null || b == null) return NaN;
+    const sa = String(a).trim(), sb = String(b).trim();
+    if (/^-?\d+$/.test(sa) && /^-?\d+$/.test(sb)) return Number(BigInt(sa) - BigInt(sb));
+    const na = Number(a), nb = Number(b);
+    return Number.isFinite(na) && Number.isFinite(nb) ? na - nb : NaN;
+  }
+
+  /* ── Streaming PAX / USTAR / GNU TAR Reader ────────────────────────────── */
+  const BLOCK = 512, utf8 = new TextDecoder();
+  const tarStr = b => { const e = b.indexOf(0); return utf8.decode(e === -1 ? b : b.subarray(0, e)); };
+  function tarNum(b) {
+    if (!b.length) return 0;
+    if (b[0] & 0x80) {
+      let v = BigInt(b[0] & 0x3f);
+      for (let i = 1; i < b.length; i++) v = (v << 8n) | BigInt(b[i]);
+      return Number(b[0] & 0x40 ? -v : v);
+    }
+    let val = 0, seen = false;
+    for (let i = 0; i < b.length; i++) {
+      if (b[i] === 0 || b[i] === 32) { if (seen) break; continue; }
+      if (b[i] < 48 || b[i] > 55) return NaN;
+      val = val * 8 + (b[i] - 48); seen = true;
+    }
+    return seen ? val : 0;
+  }
+  function parsePax(b) {
+    const out = Object.create(null);
+    for (let i = 0; i < b.length;) {
+      const sp = b.indexOf(32, i); if (sp < 0) break;
+      let len = 0;
+      for (let k = i; k < sp; k++) { const c = b[k]; if (c < 48 || c > 57) { len = -1; break; } len = len * 10 + (c - 48); }
+      if (len <= 0 || i + len <= sp || i + len > b.length) break;
+      const rec = utf8.decode(b.subarray(sp + 1, i + len)); i += len;
+      const eq = rec.indexOf('=');
+      if (eq > 0) out[rec.slice(0, eq)] = rec.endsWith('\n') ? rec.slice(eq + 1, -1) : rec.slice(eq + 1);
+    }
+    return out;
+  }
+  function cleanTarPath(raw) {
+    const out = [];
+    for (const p of raw.replace(/\\/g, '/').replace(/^\.\//, '').split('/')) {
+      if (!p || p === '.') continue;
+      if (p === '..') return null;
+      out.push(p);
+    }
+    return out.join('/');
+  }
+  async function readTar(file, onProgress) {
+    const entries = [], total = file.size;
+    let off = 0, longName = null, fPax = null, gPax = null, n = 0;
+    while (off + BLOCK <= total) {
+      const h = new Uint8Array(await file.slice(off, off + BLOCK).arrayBuffer());
+      let zero = true; for (let z = 0; z < BLOCK; z++) if (h[z]) { zero = false; break; }
+      if (zero) break;
+      const type = String.fromCharCode(h[156] || 48);
+      const pfx = tarStr(h.subarray(345, 500));
+      const name = (pfx ? pfx + '/' : '') + tarStr(h.subarray(0, 100));
+      let size = tarNum(h.subarray(124, 136));
+      if (!'xgLK'.includes(type)) { const ps = fPax?.size ?? gPax?.size; if (ps !== undefined && /^\d+$/.test(ps)) size = Number(ps); }
+      const dOff = off + BLOCK;
+      if (!Number.isFinite(size) || size < 0 || dOff + size > total) throw new Error('TAR 头部损坏：成员 "' + name + '" 大小无效');
+      if (type === 'L') longName = tarStr(new Uint8Array(await file.slice(dOff, dOff + size).arrayBuffer())).replace(/\n$/, '');
+      else if (type === 'x') fPax = parsePax(new Uint8Array(await file.slice(dOff, dOff + size).arrayBuffer()));
+      else if (type === 'g') gPax = Object.assign(gPax || Object.create(null), parsePax(new Uint8Array(await file.slice(dOff, dOff + size).arrayBuffer())));
+      else if (type !== 'K') {
+        if (type === '0' || type === '\0' || type === ' ' || type === '7') {
+          const final = cleanTarPath(fPax?.path || gPax?.path || longName || name);
+          if (final) entries.push({ name: final, size, type, blob: file.slice(dOff, dOff + size) });
+        }
+        longName = fPax = null;
+      }
+      off = dOff + Math.ceil(size / BLOCK) * BLOCK;
+      if (onProgress && (++n & 15) === 0) onProgress(Math.min(1, off / total));
+    }
+    if (onProgress) onProgress(1);
+    if (!entries.length) throw new Error('TAR 中没有找到任何文件');
+    return entries;
+  }
+
+  /* ── Fast Zero-Copy CSV & Timing Engine ────────────────────────────────── */
+  const colKey = h => h.toLowerCase().replace(/[\s-]+/g, '_');
+  const parseNum = s => { if (s == null) return null; const t = s.trim(); if (!t) return null; const n = Number(t); return Number.isFinite(n) ? n : null; };
+  const growF64 = (a, cap) => { const n = new Float64Array(cap); n.set(a); return n; };
+  function sortPair(xs, ys, n, sorted) {
+    let x = xs.subarray(0, n), y = ys.subarray(0, n);
+    if (!sorted && n > 1) {
+      const ord = Int32Array.from({ length: n }, (_, i) => i).sort((a, b) => x[a] - x[b]);
+      const sx = new Float64Array(n), sy = new Float64Array(n);
+      for (let i = 0; i < n; i++) { sx[i] = x[ord[i]]; sy[i] = y[ord[i]]; }
+      x = sx; y = sy;
+    }
+    return [x, y];
+  }
+  function parseCsv(text) {
+    const rows = [], len = text.length;
+    for (let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0; pos < len;) {
+      let nl = text.indexOf('\n', pos); if (nl === -1) nl = len;
+      let end = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+      if (end > pos) {
+        const line = text.slice(pos, end);
+        if (line.indexOf('"') === -1) {
+          const p = line.split(',').map(s => s.trim());
+          if (p.some(Boolean)) rows.push(p);
+        } else {
+          let fEnd = end, q = 0;
+          for (let i = pos; i < fEnd; i++) if (text.charCodeAt(i) === 34) q++;
+          while ((q & 1) && nl < len) {
+            nl = text.indexOf('\n', nl + 1); if (nl === -1) nl = len;
+            fEnd = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+            for (let i = end; i < fEnd; i++) if (text.charCodeAt(i) === 34) q++;
+            end = fEnd;
+          }
+          const row = []; let field = '', inQ = false;
+          for (let i = pos; i < fEnd; i++) {
+            const c = text.charCodeAt(i);
+            if (c === 34) { if (inQ && text.charCodeAt(i + 1) === 34) { field += '"'; i++; } else if (inQ || !field) inQ = !inQ; else field += '"'; }
+            else if (c === 44 && !inQ) { row.push(field.trim()); field = ''; }
+            else field += text[i];
+          }
+          if (inQ) throw new Error('Unclosed CSV field');
+          row.push(field.trim());
+          if (row.some(Boolean)) rows.push(row);
+        }
+      }
+      pos = nl + 1;
+    }
+    return rows;
+  }
+  function timeColumn(headers) {
+    const names = headers.map(colKey);
+    let idx = names.findIndex(n => /^(?:(?:capture_|monotonic_|unix_)?timestamp|time|t|elapsed|relative_time)(?:_(?:ms|us|µs|μs|ns|s|sec|seconds))?$/.test(n));
+    if (idx !== -1) return { index: idx, name: names[idx] };
+    idx = names.findIndex(n => /^(?:frame(?:_?(?:index|idx|id|number|no))?|index)$/.test(n));
+    return idx === -1 ? null : { index: idx, frame: true };
+  }
+  function timeReader(col, fps, sessionClock = false) {
+    if (col.frame) return v => { const n = parseNum(v); return n === null || n < 0 || !Number.isInteger(n) || !fps ? null : { ms: 1000 * n / fps, clock: 'frame' }; };
+    const nm = col.name, suf = nm.match(/_(ms|us|µs|μs|ns|s|sec|seconds)$/)?.[1];
+    const sc = { ms: 1, us: 1e-3, 'µs': 1e-3, 'μs': 1e-3, ns: 1e-6, s: 1000, sec: 1000, seconds: 1000 }[suf];
+    const rel = /^(elapsed|relative_time)/.test(nm) || nm === 't' || nm.startsWith('t_'), hasTs = nm.includes('timestamp');
+    return v => {
+      const n = parseNum(v);
+      if (n === null) { if (!v || v.indexOf('T') < 0) return null; const ms = Date.parse(v); return Number.isFinite(ms) ? { ms, clock: 'epoch' } : null; }
+      const mag = Math.abs(n), ms = n * (sc || (mag >= 1e17 ? 1e-6 : mag >= 1e14 ? 1e-3 : mag >= 1e11 ? 1 : 1000));
+      if (!Number.isFinite(ms)) return null;
+      const clock = rel ? 'relative' : ms >= 946684800000 && ms < 4102444800000 ? 'epoch' : sessionClock && nm === 'timestamp_ms' ? 'session' : hasTs ? 'capture' : 'relative';
+      return clock === 'session' && ms < 0 ? null : { ms, clock };
+    };
+  }
+  const quantile = (a, q) => !a.length ? null : a[Math.floor((a.length - 1) * q)] + (a[Math.ceil((a.length - 1) * q)] - a[Math.floor((a.length - 1) * q)]) * ((a.length - 1) * q % 1);
+
+  function scanUnquotedRows(text, start, maxCol, onRow) {
+    const len = text.length, st = new Int32Array(maxCol + 1), en = new Int32Array(maxCol + 1);
+    for (let p = start; p < len;) {
+      let nl = text.indexOf('\n', p); if (nl === -1) nl = len;
+      const le = nl > p && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+      if (le > p) {
+        let ci = 0, cs = p;
+        while (ci <= maxCol && cs <= le) {
+          const cm = text.indexOf(',', cs), ce = cm === -1 || cm > le ? le : cm;
+          st[ci] = cs; en[ci] = ce; ci++;
+          if (cm === -1 || cm >= le) break;
+          cs = cm + 1;
+        }
+        onRow(st, en, ci);
+      }
+      p = nl + 1;
+    }
+  }
+  function readTiming(text, nominal, schema = null) {
+    const pos0 = text.charCodeAt(0) === 0xfeff ? 1 : 0, nl = text.indexOf('\n', pos0);
+    const hdrEnd = nl === -1 ? text.length : (nl > pos0 && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl);
+    const headers = hdrEnd > pos0 ? text.slice(pos0, hdrEnd).split(',').map(s => s.trim().replace(/^"|"$/g, '')) : [];
+    const col = timeColumn(headers), dataStart = nl === -1 ? text.length : nl + 1;
+    const keepText = headers.length > 2 || (headers.length === 2 && !headers.some(h => colKey(h) === 'is_new'));
+    if (!col || col.frame) return { table: { headers, text: keepText ? text : null }, timing: null };
+
+    const sample = [];
+    for (let p = dataStart; p < text.length && sample.length < 120;) {
+      let e = text.indexOf('\n', p); if (e === -1) e = text.length;
+      const le = e > p && text.charCodeAt(e - 1) === 13 ? e - 1 : e;
+      if (le > p) {
+        const line = text.slice(p, le), v = parseNum(col.index === 0 ? (line.indexOf(',') < 0 ? line : line.slice(0, line.indexOf(','))) : line.split(',')[col.index]);
+        if (v !== null) sample.push(v);
+      }
+      p = e + 1;
+    }
+    const ds = []; for (let i = 1; i < sample.length; i++) if (sample[i] > sample[i - 1]) ds.push(sample[i] - sample[i - 1]);
+    ds.sort((a, b) => a - b);
+    const med = quantile(ds, 0.5), expNom = nominal ? 1000 / nominal : null;
+    const legacyMs = !schema && col.name === 'timestamp_ms' && ds.length >= 3 && med >= 1e6 && (expNom ? Math.abs(med / 1e6 / expNom - 1) < 0.5 : med >= 4e6 && med <= 250e6);
+    const effCol = legacyMs ? { ...col, name: 'timestamp_ns' } : col, reader = timeReader(effCol, null, !!schema);
+    const fIdx = schema ? headers.findIndex(h => colKey(h) === 'is_new') : -1;
+    const flags = fIdx !== -1 ? { captured: 0, synthetic: 0, dropped: 0, unknown: 0 } : null;
+
+    let cap = Math.max(64, Math.ceil((text.length - dataStart) / 14)), pLen = 0, fLen = 0, sorted = true;
+    let px = new Float64Array(cap), py = new Float64Array(cap), fwd = new Float64Array(cap);
+    let first = null, clock = null, prev = null, endMs = null, valid = 0, invalid = 0, duplicates = 0, reversed = 0;
+    const feed = (tsStr, flStr) => {
+      if (flags) { const f = flStr?.trim(); flags[f === '1' ? 'captured' : f === '2' ? 'synthetic' : f === '0' ? 'dropped' : 'unknown']++; }
+      const st = reader(tsStr);
+      if (!st || (clock !== null && st.clock !== clock)) { invalid++; return; }
+      const ms = st.ms; if (first === null) { first = ms; clock = st.clock; }
+      valid++; if (endMs === null || ms > endMs) endMs = ms;
+      if (prev !== null && Number.isFinite(ms - prev)) {
+        const iv = ms - prev;
+        if (pLen === cap) { cap *= 2; px = growF64(px, cap); py = growF64(py, cap); fwd = growF64(fwd, cap); }
+        if (pLen > 0 && ms < px[pLen - 1]) sorted = false;
+        px[pLen] = ms; py[pLen] = iv; pLen++;
+        if (iv > 0) fwd[fLen++] = iv; else if (iv === 0) duplicates++; else reversed++;
+      }
+      prev = ms;
+    };
+    if (text.indexOf('"', dataStart) === -1) {
+      scanUnquotedRows(text, dataStart, Math.max(col.index, fIdx), (st, en, ci) => {
+        if (col.index < ci) feed(text.slice(st[col.index], en[col.index]), fIdx >= 0 && fIdx < ci ? text.slice(st[fIdx], en[fIdx]) : '');
+      });
+    } else for (const r of parseCsv(text).slice(1)) feed(r[col.index], fIdx >= 0 ? r[fIdx] : '');
+
+    const fwdS = fwd.subarray(0, fLen).sort(), median = quantile(fwdS, 0.5), expected = nominal ? 1000 / nominal : median;
+    let gaps = null; if (expected) { gaps = 0; for (let i = 0; i < fLen; i++) if (fwdS[i] > expected * 1.5) gaps++; }
+    const [x, y] = sortPair(px, py, pLen, sorted);
+    const timing = { first, clock, end: endMs, x, y, length: pLen, valid, invalid, duplicates, reversed, median, expected, gaps, legacyMs, p95: quantile(fwdS, 0.95), max: fLen ? fwdS[fLen - 1] : null, hz: median ? 1000 / median : null };
+    if (flags) timing.flags = flags;
+    return { table: { headers, text: keepText ? text : null, column: legacyMs ? effCol : null }, timing };
+  }
+
+  function readSignals(src, name, fps, clock, origin, sessionClock = false, relStart = 0) {
+    const isStr = typeof src === 'string', text = isStr ? src : src.text;
+    let headers = isStr ? null : src.headers, rows = isStr ? null : src.rows, dataStart = 0;
+    if (!rows && text) {
+      const s0 = text.charCodeAt(0) === 0xfeff ? 1 : 0, nl = text.indexOf('\n', s0);
+      const end = nl === -1 ? text.length : (nl > s0 && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl);
+      if (!headers) headers = text.slice(s0, end).split(',').map(s => s.trim().replace(/^"|"$/g, ''));
+      dataStart = nl === -1 ? text.length : nl + 1;
+    }
+    if (!headers?.length) return [];
+    const col = (!isStr && src.column) || timeColumn(headers); if (!col) return [];
+    const reader = timeReader(col, fps, sessionClock), sIdx = headers.findIndex(h => colKey(h) === 'source_id');
+    const cols = headers.map((l, i) => ({ label: l, index: i })).filter(c => c.label && c.index !== col.index && c.index !== sIdx && !/^(?:index|is_new|host_timestamp_ns|frame(?:_?(?:index|idx|id|number|no))?)$/.test(colKey(c.label)));
+    if (!cols.length) return [];
+    const est = text ? Math.max(64, Math.ceil((text.length - dataStart) / 48)) : Math.max(64, rows.length);
+    const groups = new Map();
+    const getG = (source, st) => {
+      let g = groups.get(source);
+      if (!g) {
+        const anc = st.clock === 'session' || (origin !== null && st.clock === clock);
+        const base = st.clock === 'session' || st.clock === 'frame' ? 0 : anc ? origin : st.ms;
+        g = { base, anc, clock: st.clock, sigs: cols.map(c => ({ label: c.label, index: c.index, x: new Float64Array(est), y: new Float64Array(est), len: 0, cap: est, min: Infinity, max: -Infinity, sum: 0, sorted: true })) };
+        groups.set(source, g);
+      }
+      return g;
+    };
+    const push = (sig, sec, v) => {
+      const n = sig.len;
+      if (n === sig.cap) { sig.cap *= 2; sig.x = growF64(sig.x, sig.cap); sig.y = growF64(sig.y, sig.cap); }
+      if (n > 0 && sec < sig.x[n - 1]) sig.sorted = false;
+      sig.x[n] = sec; sig.y[n] = v; sig.len = n + 1;
+      if (v < sig.min) sig.min = v; if (v > sig.max) sig.max = v; sig.sum += v;
+    };
+    if (!rows && text && text.indexOf('"', dataStart) === -1) {
+      scanUnquotedRows(text, dataStart, Math.max(col.index, sIdx, ...cols.map(c => c.index)), (st, en, ci) => {
+        if (col.index >= ci) return;
+        const stamp = reader(text.slice(st[col.index], en[col.index])); if (!stamp) return;
+        const g = getG(sIdx >= 0 && sIdx < ci ? text.slice(st[sIdx], en[sIdx]).trim() : '', stamp);
+        if (stamp.clock !== g.clock) return;
+        const sec = (stamp.ms - g.base) / 1000 + (g.anc ? 0 : relStart); if (!Number.isFinite(sec)) return;
+        for (let k = 0; k < g.sigs.length; k++) {
+          const sig = g.sigs[k], idx = sig.index;
+          if (idx >= ci || st[idx] === en[idx]) continue;
+          const v = Number(text.slice(st[idx], en[idx]));
+          if (Number.isFinite(v)) push(sig, sec, v);
+        }
+      });
+    } else {
+      for (const r of rows || parseCsv(text).slice(1)) {
+        const stamp = reader(r[col.index]); if (!stamp) continue;
+        const g = getG(sIdx >= 0 ? (r[sIdx] || '') : '', stamp);
+        if (stamp.clock !== g.clock) continue;
+        const sec = (stamp.ms - g.base) / 1000 + (g.anc ? 0 : relStart); if (!Number.isFinite(sec)) continue;
+        for (const sig of g.sigs) { const v = parseNum(r[sig.index]); if (v !== null) push(sig, sec, v); }
+      }
+    }
+    const out = [];
+    for (const [source, g] of groups) for (const sig of g.sigs) {
+      if (!sig.len) continue;
+      const [x, y] = sortPair(sig.x, sig.y, sig.len, sig.sorted);
+      out.push({ label: sig.label, index: sig.index, name, source, clock: g.clock, anchored: g.anc, x, y, length: sig.len, min: sig.min, max: sig.max, mean: sig.sum / sig.len });
+    }
+    return out;
+  }
+
+  function alignChannels(channels) {
+    const meas = channels.filter(c => c.timing?.first != null);
+    const ref = ['session', 'epoch', 'capture'].map(clock => ({ clock, ch: meas.filter(c => c.timing.clock === clock) })).sort((a, b) => b.ch.length - a.ch.length)[0];
+    const ok = ref.ch.length > 0 && (ref.clock !== 'capture' || ref.ch.some(c => c.timing.first !== 0));
+    const origin = !ok ? null : ref.clock === 'session' ? 0 : Math.min(...ref.ch.map(c => c.timing.first));
+    for (const c of channels) c.offset = origin !== null && ref.ch.includes(c) ? (c.timing.first - origin) / 1000 : null;
+    return { origin, clock: ok ? ref.clock : null, measured: meas.length };
+  }
+  const lowerBound = (a, v) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >>> 1; if (a[m] < v) lo = m + 1; else hi = m; } return lo; };
+  const csvText = rows => rows.map(r => r.map(v => { if (v == null) return ''; let s = String(v); if (typeof v === 'string' && /^[\s\r\n]*[=+@-]/.test(s)) s = "'" + s; return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n') + '\r\n';
+
+  /* ── 3588 Metadata & Dataset Normalization ─────────────────────────────── */
+  function parseSessionMeta(meta, info, sealed, calib) {
+    const cameras = Object.create(null);
+    const add = (k, r) => { if (!k || !r) return; const sp = resolveRole(k); cameras[k] = r; if (sp) cameras[sp.role] = cameras[sp.channel] = r; };
+    if (meta?.modalities) for (const k in meta.modalities) { const m = meta.modalities[k]; add(k.replace(/^observation\.image\./i, ''), { hz: positive(m.hz_nominal ?? m.fps), rawHz: positive(m.raw_hz_nominal), frames: positive(m.frames) }); }
+    const list = info?.cameras || meta?.cameras;
+    if (Array.isArray(list)) for (const c of list) add(c.role, { role: c.role, required: c.required !== false, hz: positive(c.media_fps ?? c.mp4_fps ?? c.encoded_fps ?? info?.output_fps ?? meta?.output_fps), rawHz: positive(c.raw_fps), frames: positive(c.media_samples ?? c.mp4_frames ?? c.real_frames), realFrames: c.real_frames, syntheticFrames: c.synthetic_frames ?? c.filled_frames, droppedFrames: c.dropped_frames, ptsOffsetMs: c.pts_offset_ms });
+    const triggerHz = positive(info?.trigger_hz ?? meta?.trigger_hz), outputFps = positive(info?.output_fps ?? meta?.output_fps ?? meta?.fps_config ?? meta?.fps);
+    const align = info?.camera_alignment || meta?.camera_alignment || null;
+    const validForTraining = typeof info?.valid_for_training === 'boolean' ? info.valid_for_training : typeof meta?.valid_for_training === 'boolean' ? meta.valid_for_training : typeof sealed?.valid_for_training === 'boolean' ? sealed.valid_for_training : null;
+    return {
+      cameras, triggerHz, outputFps, align, syncLimitMs: align?.max_allowed_span_ns ? align.max_allowed_span_ns / 1e6 : null,
+      validForTraining, qualityLabels: info?.quality?.labels || meta?.quality?.labels || [],
+      cadence: triggerHz && outputFps ? triggerHz + '→' + outputFps : null, rfWindow: info?.rf_window || meta?.rf_window || null,
+      sealStatus: sealed?.status || null, trackerCalib: calib || null,
+      is3588V3: info?.schema === 'refactor.k7c.dataset.v1' || !!align?.max_allowed_span_ns || Array.isArray(list)
+    };
+  }
+
+  /* ── Manifest Worker Pool & Clock Bus ──────────────────────────────────── */
+  const bits = Object.freeze({ SYNC_FAIL: 1, SYNC_WARN: 2, SYNTHETIC: 4, SEQUENCE: 8, CAMERA: 16, GRIPPER: 32, IMU: 64, POSE: 128, BUTTON: 256 });
+  const sensorFlags = Object.freeze({ PRESENT: 1, VALID: 2, GAP: 4, INTERPOLATED: 8, ENCODER: 16, LATE: 32, INVALID: 64, RAW: 128 });
+  const defaults = Object.freeze({ warnMs: 1, failMs: 10, gripperMs: 15, imuMs: 25, syntheticPct: 1 });
+  const MAX_POOL = Math.min(4, Math.max(2, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2));
+  const pool = []; let workerUrl = null;
+  const acquireW = () => pool.length ? pool.pop() : new Worker(workerUrl || (workerUrl = URL.createObjectURL(new Blob([global.ManifestWorkerSource], { type: 'text/javascript' }))), { name: 'neoteai-manifest' });
+  const releaseW = (w, drop) => { if (!w) return; w.onmessage = w.onerror = w.onmessageerror = null; if (drop || pool.length >= MAX_POOL) w.terminate(); else pool.push(w); };
+  if (typeof addEventListener === 'function') addEventListener('pagehide', e => { if (!e.persisted) { while (pool.length) pool.pop().terminate(); if (workerUrl) { URL.revokeObjectURL(workerUrl); workerUrl = null; } } });
+
+  const manifestEntry = entries => entries.find(e => /(?:^|\/)meta\/global_frame_manifest\.jsonl$/i.test(e.name.replace(/\\/g, '/'))) || entries.find(e => /(?:^|\/)global_frame_manifest\.jsonl$/i.test(e.name.replace(/\\/g, '/'))) || null;
+  function loadThresholds() {
+    const s = storeJson('rdv.qa.thresholds', {}), v = { ...defaults };
+    for (const k in v) if (Number.isFinite(s[k]) && s[k] > 0) v[k] = s[k];
+    if (s.syntheticPct === 0) v.syntheticPct = 0;
+    return v.warnMs > v.failMs ? { ...defaults } : { ...v, syntheticPct: Math.min(100, v.syntheticPct) };
+  }
+  function run(blob, { thresholds = loadThresholds(), summaryOnly = false, fps = 30, signal } = {}) {
+    return new Promise((res, rej) => {
+      if (signal?.aborted) { rej(signal.reason); return; }
+      let w; try { w = acquireW(); } catch (e) { rej(e); return; }
+      const done = (drop, fn, arg) => { signal?.removeEventListener('abort', onA); releaseW(w, drop); w = null; fn(arg); };
+      const onA = () => done(true, rej, signal.reason);
+      signal?.addEventListener('abort', onA, { once: true });
+      w.onmessage = ({ data }) => data.error ? done(false, rej, new Error(data.error)) : done(false, res, data);
+      w.onerror = ev => { ev.preventDefault(); done(true, rej, new Error(ev.message || 'Manifest worker failed')); };
+      w.onmessageerror = () => done(true, rej, new Error('Unable to transfer manifest columns'));
+      try { w.postMessage({ blob, thresholds, summaryOnly, fps }); } catch (e) { done(true, rej, e); }
+    });
+  }
+  function cameraKey(d, name) {
+    if (!d) return null;
+    if (d.cameraKeys.includes(name)) return name;
+    const sp = resolveRole(name);
+    if (sp) { if (d.cameraKeys.includes(sp.role)) return sp.role; if (d.cameraKeys.includes(sp.channel)) return sp.channel; }
+    const norm = name.replace(/^observation\.image\./i, '').replace(/[._-]/g, '').toLowerCase();
+    return d.cameraKeys.find(k => k.replace(/^observation\.image\./i, '').replace(/[._-]/g, '').toLowerCase() === norm) ?? null;
+  }
+  const nearest = (d, t) => { const v = d.timeSec; if (!v.length) return -1; const i = lowerBound(v, t); return i === 0 || i === v.length ? Math.min(i, v.length - 1) : (t - v[i - 1] <= v[i] - t ? i - 1 : i); };
+  const frameAtTime = (d, t) => { const v = d.timeSec; if (!v.length) return -1; const i = lowerBound(v, t); return v[i] === t ? i : Math.max(0, i - 1); };
+  const mediaTime = (d, i) => d.timeSec[i] - d.timeSec[0];
+  const annotationKey = ep => (ep.identity || ep.source.replace(/\.tar$/i, '')) + ':' + ep.qa.key;
+  const rawAt = (d, i) => !d?.raw?.buffer || i < 0 || i >= d.timeSec.length ? null : JSON.parse(utf8.decode(new Uint8Array(d.raw.buffer, d.raw.start[i], d.raw.end[i] - d.raw.start[i])));
+  function clock() {
+    const subs = new Set(), ev = { data: null, index: -1, time: 0, playing: false, exact: true };
+    let lastD = null, rIdx = -1, rCache = null;
+    return {
+      get current() { return ev; },
+      publish(data, time, playing, exact, index) {
+        if (lastD !== data) { lastD = data; rIdx = -1; rCache = null; }
+        ev.data = data; ev.index = data ? (index ?? (playing ? frameAtTime : nearest)(data, time + data.timeSec[0])) : -1;
+        ev.time = time; ev.playing = playing; ev.exact = exact;
+        for (const fn of subs) fn(ev);
+      },
+      subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+      raw(i = ev.index) { if (!ev.data || i < 0 || i >= ev.data.timeSec.length) return null; if (i !== rIdx) { rCache = rawAt(ev.data, i); rIdx = i; } return rCache; }
+    };
+  }
+
+  /* ── Unified Bilingual Strings (zh / en) ───────────────────────────────── */
+  const ViewerStrings = {
+    offline: ['本地离线', 'Offline'], openFolder: ['打开文件夹', 'Open folder'], openTar: ['导入 TAR', 'Import TAR'],
+    chooseTar: ['选择 TAR 文件', 'Choose TAR files'], sessions: ['录制会话', 'Recordings'], search: ['查找会话', 'Find recording'],
+    shortcuts: ['键盘快捷键', 'Shortcuts'], privacy: ['文件仅在当前浏览器读取', 'Files stay local'],
+    sidebarToggle: ['切换侧栏', 'Toggle sidebar'], toggleTheme: ['切换主题', 'Toggle theme'],
+    noSessions: ['导入的录制会显示在这里。', 'Imported recordings appear here.'], noMatches: ['没有匹配的会话。', 'No matching recordings.'],
+    welcomeTitle: ['NeoteAI 录制分析工作台', 'NeoteAI Recording Workspace'],
+    welcomeDesc: ['多路相机同步回放、时间同步质检、触觉热力与 3D 轨迹分析。', 'Multi-camera playback, sync QA, tactile heatmaps and 3D diagnostics.'],
+    startTitle: ['打开一段录制', 'Open a recording'], startDesc: ['拖入设备导出的 .tar，或打开已解压的会话目录。', 'Drop device-exported .tar files or open an extracted folder.'],
+    featureVideo: ['多路同步回放', 'Multi-camera playback'], featureVideoDesc: ['支持双目拆分、双腕鱼眼与触觉热力差分。', 'Stereo split, dual wrist fisheye and tactile heatmaps.'],
+    featureTiming: ['时间同步质检', 'Sync & timing QA'], featureTimingDesc: ['自动统计每帧最大时间差、跳帧补帧与训练可用性。', 'Auto per-frame sync spread, drops, fills and training checks.'],
+    featureSignals: ['联动曲线与 3D 空间', 'Linked plots & 3D space'], featureSignalsDesc: ['夹爪、IMU 与机械臂轨迹同步缩放，异常一键跳转。', 'Synchronized gripper, IMU and pose plots with anomaly jump.'],
+    closeSession: ['关闭会话', 'Close'], cameraViews: ['相机回放', 'Cameras'], analysis: ['数据分析', 'Analysis'],
+    allCameras: ['全部', 'All'], mainCameras: ['主相机', 'Main'], tactileCameras: ['触觉', 'Tactile'], custom: ['自定义', 'Custom'],
+    layout: ['布局', 'Layout'], layoutClear: ['清晰', 'Clear'], layoutCompact: ['紧凑', 'Compact'], layoutSingle: ['单屏', 'One screen'], layoutAuto: ['自适应', 'Auto'],
+    alignment: ['对齐', 'Align'], byCapture: ['采集时间', 'Capture time'], byVideo: ['视频起点', 'Video start'],
+    split: ['拆分双眼', 'Split stereo'], merge: ['合并双眼', 'Merge stereo'], splitUnavailable: ['仅支持双目总览视频（32:9 或 8:3）', 'Requires stereo overview (32:9 or 8:3)'],
+    selectAll: ['全选', 'All'], none: ['清空', 'Clear'], gridColumns: ['列数', 'Cols'], apply: ['应用', 'Apply'], noVisible: ['当前没有显示相机。', 'No cameras visible.'],
+    overview: ['总览 (Ego)', 'Overview (Ego)'], wristLeft: ['左腕鱼眼', 'Left wrist'], wristRight: ['右腕鱼眼', 'Right wrist'],
+    tactileLL: ['左手·左触觉', 'Left·L tactile'], tactileLR: ['左手·右触觉', 'Left·R tactile'], tactileRL: ['右手·左触觉', 'Right·L tactile'], tactileRR: ['右手·右触觉', 'Right·R tactile'],
+    qaLeftArm: ['左臂 / 左手', 'Left arm'], qaRightArm: ['右臂 / 右手', 'Right arm'], eyeLeft: ['左眼', 'Left eye'], eyeRight: ['右眼', 'Right eye'],
+    channels: ['{n} 路相机', '{n} cams'], focus: ['聚焦 {name}', 'Focus {name}'], noTimestamp: ['无时间戳', 'No timestamp'], preparing: ['读取视频…', 'Loading…'],
+    beforeStart: ['尚未到达起点', 'Not started'], afterEnd: ['已结束', 'Ended'], videoError: ['无法播放此视频（检查 HEVC 支持）。', 'Cannot play video (check HEVC).'],
+    videoBlocked: ['浏览器阻止了播放，请点击重试。', 'Playback blocked; click Play.'], duration: ['会话时长', 'Duration'], timingCoverage: ['时间戳覆盖', 'Coverage'],
+    startSpread: ['起始偏移', 'Start spread'], gapCount: ['长间隔', 'Long gaps'], timelineAnalysis: ['时间序列', 'Time series'],
+    chartDescription: ['拖动定位，Shift+拖动缩放，双击重置。', 'Drag to seek, Shift-drag to zoom, dbl-click to reset.'],
+    intervals: ['帧间隔', 'Intervals'], signals: ['数据曲线', 'Signals'], selectTrack: ['选择通道', 'Select trace'],
+    noIntervals: ['无帧间隔数据。', 'No intervals.'], noSignals: ['未找到数值 CSV。', 'No numeric CSV.'],
+    intervalMeta: ['跨度 {span} · 参考 {expected} · P95 {p95} · 最大 {max}', 'Span {span} · Exp {expected} · P95 {p95} · Max {max}'],
+    signalMeta: ['{n} 样本 · 最小 {min} · 均值 {mean} · 最大 {max} · {clock}', '{n} pts · Min {min} · Mean {mean} · Max {max} · {clock}'],
+    signalAnchored: ['采集时钟', 'Capture clock'], signalRelative: ['相对起点', 'Relative'], signalFrame: ['帧率换算', 'Frame rate'],
+    channelQuality: ['通道质量', 'Channel quality'], gapDefinition: ['长间隔指超过参考间隔 1.5 倍。', 'Long gap exceeds 1.5x expected interval.'],
+    exportCsv: ['导出 CSV', 'Export CSV'], exportDone: ['已导出 CSV。', 'CSV exported.'], noAlignment: ['按视频起点对齐。', 'Aligned to video start.'],
+    captureAlignment: ['偏移相对最早采集时间。', 'Offsets relative to earliest capture.'], sessionAlignment: ['时间戳以会话起点为零。', 'Relative to session start.'],
+    videoAlignment: ['回放按视频起点对齐。', 'Playback aligned to video start.'], partialAlignment: ['{n} 路按视频起点。', '{n} cams use video start.'],
+    legacyTiming: ['{n} 路旧时间戳按纳秒换算。', '{n} legacy ns converted.'], malformedData: ['{n} 个文件解析失败。', '{n} malformed files.'],
+    channel: ['通道', 'Channel'], resolution: ['分辨率', 'Res'], timestampSource: ['时间戳源', 'Source'], rawTiming: ['原始采集', 'Raw'], encodedTiming: ['编码帧', 'Encoded'],
+    synthetic: ['补帧', 'Syn'], confirmedDrop: ['丢帧', 'Drop'], offset: ['起始偏移', 'Offset'], sampleCount: ['有效行', 'Rows'], effectiveRate: ['实测 Hz', 'Hz'],
+    p95: ['P95', 'P95'], maxInterval: ['最大', 'Max'], duplicates: ['重复', 'Dup'], reversed: ['倒序', 'Rev'], invalid: ['无效', 'Bad'],
+    metadata: ['会话元数据', 'Metadata'], legacyCharts: ['原始采集间隔与附加曲线', 'Raw intervals & extra CSV'],
+    seek: ['进度', 'Progress'], backFive: ['后退 5s', 'Back 5s'], forwardFive: ['前进 5s', 'Fwd 5s'], frameBack: ['上一帧 (,)', 'Prev (,)'], frameForward: ['下一帧 (.)', 'Next (.)'],
+    frameLabel: ['{now} / {total} 帧', '{now} / {total}'], frameHint: ['点击输入帧号或时间跳转 (G) · {name}', 'Click to jump to frame/time (G) · {name}'],
+    jumpPrompt: ['输入帧号（如 1691）或时间（如 28.2 或 00:28.2）', 'Jump to frame # (e.g. 1691) or time (e.g. 28.2 / 00:28.2)'],
+    jumpInvalid: ['无法识别的帧号或时间。', 'Invalid frame or time.'],
+    setLoopA: ['设 A 点', 'Set A'], setLoopB: ['设 B 点', 'Set B'], clearLoop: ['清除循环', 'Clear loop'], invalidLoop: ['B 需晚于 A 至少一帧。', 'B must follow A.'],
+    loopSet: ['{marker} = {time}', '{marker} = {time}'], speed: ['倍速', 'Speed'], fullscreen: ['全屏', 'Fullscreen'], fullscreenUnavailable: ['无法全屏。', 'No fullscreen.'],
+    play: ['播放', 'Play'], pause: ['暂停', 'Pause'], close: ['关闭', 'Close'], fit: ['适应', 'Fit'], panHint: ['放大后拖动平移', 'Drag to pan'],
+    togglePlayback: ['播放/暂停', 'Play/pause'], stepFrame: ['逐帧步进', 'Step frame'], dropTitle: ['释放导入 TAR', 'Drop TAR files'],
+    loadingTitle: ['正在读取…', 'Loading…'], wrongType: ['请选择 .tar 文件。', 'Select .tar files.'], noVideo: ['未找到相机视频。', 'No camera videos found.'],
+    importFailed: ['导入 {name} 失败：{reason}', 'Failed {name}: {reason}'], importDone: ['已打开 {n} 段录制。', 'Opened {n} recording(s).'],
+    qaFilter: ['质检筛选', 'QA filter'], qaAll: ['全部', 'All'], qaAbnormal: ['异常', 'Issues'], qaNormal: ['正常', 'Pass'], qaReview: ['待复核', 'Review'],
+    qaBatch: ['批量质检总览', 'Batch QA'], qaTitle: ['会话质检', 'Episode QA'], qaThresholds: ['阈值', 'Thresholds'], qaMark: ['打标', 'Label'],
+    qaAccepted: ['合格', 'Accepted'], qaDiscard: ['废弃', 'Discard'], qaUnmarked: ['未标', 'Unlabeled'], qaFrames: ['帧数', 'Frames'],
+    qaSync: ['最大/P95 同步差', 'Max/P95 sync'], qaHardware: ['时钟源', 'Clock'], qaHardwareYes: ['硬触发', 'HW sync'], qaHardwareNo: ['未验证', 'Unverified'],
+    qaClockUvc: ['设备时钟', 'Device clock'], qaUnknown: ['未知', 'Unknown'], qaSynthetic: ['补帧', 'Fill'], qaSequence: ['跳帧/丢帧', 'Frame jump'],
+    qaPose: ['轨迹 L/R', 'Pose L/R'], qaGaps: ['断流', 'Gaps'], qaCamera: ['相机缺组', 'Incomplete group'], qaMissingPose: ['轨迹丢失', 'Pose lost'],
+    qaSyncCritical: ['同步超限', 'Sync fail'], qaSyncWarning: ['同步告警', 'Sync warn'], qaSensor: ['外设告警', 'Sensor warn'], qaIncomplete: ['记录不完整', 'Incomplete'],
+    qaNoManifest: ['无帧清单', 'No manifest'], qaManifestError: ['清单读取失败', 'Manifest error'], qaIndexing: ['读取帧清单…', 'Indexing…'],
+    qaWarnMs: ['同步告警线 (ms)', 'Warn (ms)'], qaFailMs: ['同步超限线 (ms)', 'Fail (ms)'], qaGripMs: ['夹爪间隔 (ms)', 'Gripper (ms)'], qaImuMs: ['IMU 间隔 (ms)', 'IMU (ms)'],
+    qaSyntheticPct: ['补帧占比 (%)', 'Fill (%)'], qaThresholdHint: ['录制自带的同步限值判定（within_sync_limit=false）仍会标为超限。', 'Recorded sync_limit=false still marks a failure.'],
+    qaThresholdInvalid: ['告警线须 ≤ 超限线。', 'Warn must be ≤ fail.'], qaReset: ['恢复默认', 'Reset'], qaJumpHint: ['点击跳转到对应帧', 'Click to jump to frame'],
+    qaTrainValid: ['训练可用', 'Trainable'], qaTrainYes: ['可用', 'Valid'], qaTrainNo: ['不可用', 'Invalid'], qaCadence: ['帧率模式', 'FPS mode'],
+    qaEgoDriftHint: ['60 Hz 档位 Ego 读出 16.711ms 存在 ~2.65ms/s 漂移，严格同步建议 30→30', '60 Hz Ego readout drifts ~2.65 ms/s; use 30→30 for strict sync'],
+    qaLowLight: ['暗光增亮', 'Low-light'], qaContact: ['接触', 'Contact'], qaTrackSync: ['同步', 'Sync'], qaTrackCam: ['相机', 'Cam'], qaTrackBtn: ['按键', 'Btn'], qaTrackSensor: ['外设', 'Sens'],
+    qaDiagnosis: ['本帧结论', 'Summary'], qaClockDetails: ['底层时钟字段', 'Clock details'], qaStatus: ['状态', 'Status'], qaStateNormal: ['正常', 'OK'],
+    qaUnconfigured: ['未配置', 'Not equipped'], qaNoFrame: ['缺帧', 'No frame'], qaSpanRange: ['最早→最晚相机', 'Earliest→latest'], qaSyncLimitFail: ['未通过同步限值', 'Exceeded sync limit'],
+    qaSyntheticShort: ['补帧', 'Fill'], qaJump: ['跳帧', 'Jump'], qaRepeat: ['重复', 'Rep'], qaPoseDisabled: ['未启用轨迹', 'Pose off'],
+    qaHealthy: ['本帧正常', 'Frame healthy'], qaHealthySpan: ['本帧正常 · 相机最大时间差 {span} ms', 'Healthy · max camera spread {span} ms'],
+    qaLate: ['采样偏慢', 'Slow'], qaInvalid: ['断流/异常', 'Gap/bad'], qaSyncSpan: ['相机最大时间差', 'Max camera spread'],
+    qaWithin: ['≤1ms / ≤限值', '≤1ms / ≤lim'], qaWithinLimit: ['达标率', 'Within limit'], qaExposure: ['曝光中心偏差(ms)', 'Exp offset(ms)'], qaGroupValid: ['本帧相机齐全', 'All cams valid'],
+    qaAngle: ['开合角(°)', 'Angle(°)'], qaRawCode: ['编码器值', 'Raw'], qaButton: ['侧键按下', 'Button'], qaAlpha: ['插值系数', 'Interp'], qaSampleInterval: ['采样间隔(ms)', 'Interval(ms)'],
+    qaSensorState: ['状态', 'State'], qaSensorOk: ['正常', 'OK'], qaSensorInterp: ['正常（插值）', 'OK (interp)'], qaSensorGap: ['异常：断流超时', 'Gap exceeded'], qaSensorEnc: ['异常：编码器失效', 'Encoder bad'], qaSensorBad: ['异常：数据无效', 'Invalid'],
+    qaAcceleration: ['加速度(g)', 'Accel(g)'], qaAngularVelocity: ['角速度(°/s)', 'Gyro(°/s)'], qaPosePos: ['位置 (m)', 'Pos (m)'], qaPoseQuat: ['姿态 (四元数)', 'Quat'], qaPoseDr: ['纯IMU推算', 'IMU-DR'],
+    qaLeftGripName: ['左夹爪', 'Left gripper'], qaRightGripName: ['右夹爪', 'Right gripper'], qaOSD: ['画面角标', 'Overlay'], qaRotate: ['旋转 180°', 'Rotate 180°'],
+    qaMirror: ['水平镜像', 'Mirror'], qaInspector: ['单帧详情', 'Frame info'], qaFrameInspectorToggle: ['单帧详情 (D)', 'Frame info (D)'],
+    qaInspectEmpty: ['导入含帧清单的录制即可查看逐帧详情。', 'Load a manifest to inspect frames.'], qaSyncDetails: ['时间同步', 'Sync'], qaCameraDetails: ['各路相机', 'Cameras'],
+    qaSensorDetails: ['夹爪与 IMU', 'Grippers & IMU'], qaCopyFrame: ['复制本帧', 'Copy'], qaSaveMosaic: ['保存拼图', 'Mosaic'],
+    qaCopied: ['已复制。', 'Copied.'], qaCopyError: ['剪贴板不可用。', 'Clipboard error.'], qaNoImage: ['无画面', 'No image'], qaScreenshotError: ['截图失败。', 'Mosaic failed.'],
+    qaTimeline: ['异常时间轴（点击定位，悬停预览）', 'Timeline (click to seek, hover to preview)'], qaPrevAnomaly: ['上一异常 ([)', 'Prev ([)'], qaNextAnomaly: ['下一异常 (])', 'Next (])'],
+    qaAnomalyTypes: ['筛选', 'Filter'], qaNoAnomaly: ['无匹配异常帧。', 'No matching anomaly.'], qaSensorHealth: ['外设', 'Sensors'],
+    qaGripIssue: ['夹爪异常', 'Gripper'], qaImuIssue: ['IMU 异常', 'IMU'], qaButtonEdge: ['按键切换', 'Button'], qaLoopToggle: ['循环 (L)', 'Loop (L)'],
+    qaSetLoopFirst: ['请先设 A 和 B。', 'Set A & B first.'], qaSound: ['主相机声音', 'Audio'], qaJumpHelp: ['异常跳转', 'Jump anomaly'], qaGotoHelp: ['跳转指定帧', 'Jump to frame'],
+    qaFrameHelp: ['步进 1/10 帧', 'Step 1/10'], qaLoopHelp: ['A/B 循环', 'A/B loop'], qaMarkHelp: ['质检打标（再按取消）', 'Label (press again to clear)'],
+    qaPlotAccel: ['加速度(g)', 'Accel(g)'], qaPlotGyro: ['角速度(°/s)', 'Gyro(°/s)'], qaPlotCompact: ['自适应', 'Auto'], qaPlotFull: ['全量程', 'Full'],
+    qaWarnRef: ['告警线', 'warn'], qaGripThreshold: ['夹爪', 'Grip'], qaImuThreshold: ['IMU', 'IMU'], qaAccelRef: ['1g 参考', '1g'], qaGyroRef: ['零点', '0'],
+    qaLinked: ['联动分析', 'Linked'], qaSplitHandle: ['拖动调整高度', 'Resize'], qaPlotOffsets: ['相机时间同步', 'Camera sync'],
+    qaPlotSequence: ['丢帧与补帧', 'Drops & fills'], qaPlotGrippers: ['夹爪与按键', 'Grippers'], qaPlotImu: ['IMU 与外设间隔', 'IMU & intervals'],
+    qaPlotHelp: ['拖动定位，Shift+拖动缩放，双击重置。', 'Drag seek, Shift-drag zoom, dbl-click reset.'],
+    qaPlotHover: ['悬停跟随', 'Hover'], qaPlotZoom: ['框选缩放', 'Zoom'], qaPlotReset: ['重置缩放', 'Reset'], qaPlotSpan: ['显示最大时间差', 'Show max spread'],
+    qaPlotAngle: ['开合角(°)', 'Angle'], qaPlotRaw: ['编码器值', 'Raw'], qaPlotSpeed: ['开合速度(°/s)', 'Speed'], qaPlotDt: ['采样间隔(ms)', 'Interval(ms)'],
+    qaPlotLeft: ['左夹爪', 'Left'], qaPlotRight: ['右夹爪', 'Right'], qaPlotLeftButton: ['左侧键', 'L btn'], qaPlotRightButton: ['右侧键', 'R btn'],
+    qaPlotButtonTracks: ['色带表示按键按下区间。', 'Colored bars show button presses.'], qaPlotGripperNote: ['左右夹爪开合角随时间变化。', 'Left vs right gripper over time.'],
+    qaPlotOffsetNote: ['各路相机相对本帧中心时间的快慢（ms，越近 0 越同步）；虚线为最大时间差。', 'Per-camera offset from frame center (ms, closer to 0 = tighter sync); dashed = max spread.'],
+    qaPlotTimeAxis: ['时间 (s)', 'Time (s)'], qaPlotOffsetAxis: ['偏差 / 时间差 (ms)', 'Offset / spread (ms)'], qaPlotSeries: ['曲线开关', 'Traces'],
+    qaPlotNoData: ['暂无帧清单曲线。', 'No manifest traces.'], qaPlotChoose: ['请至少勾选一张图。', 'Select a chart.'], qaPlotUnavailable: ['图表库不可用。', 'Chart unavailable.'],
+    qaTactileAuto: ['自动选静帧基准', 'Auto baseline'], qaTactile: ['触觉增强', 'Tactile'], qaTactileRaw: ['原图', 'Raw'], qaTactileDiff: ['差分', 'Diff'], qaTactileHeat: ['热力', 'Heat'],
+    qaTactileBase: ['以当前帧为基准', 'Use current'], qaTactileGain: ['灵敏度', 'Gain'], qaTactilePending: ['采样基准…', 'Sampling…'], qaTactileBaseline: ['基准帧 {time}', 'Base {time}'],
+    qaTactileUnavailable: ['部分触觉基准读取失败。', 'Some baselines failed.'], qaTactileReadError: ['触觉读取失败。', 'Tactile read failed.'],
+    qaSpatial: ['3D 轨迹与姿态', '3D Pose & IMU'], qaSpatialOpen: ['展开 3D', 'Show 3D'], qaSpatialClose: ['收起 3D', 'Hide 3D'],
+    qaSpatialReset: ['复位视角', 'Reset'], qaSpatialLoading: ['加载 3D 组件…', 'Loading 3D…'], qaSpatialUnsupported: ['WebGL 2 不可用。', 'WebGL 2 unavailable.'],
+    qaSpatialNoPose: ['存在轨迹丢失', 'Pose outages'], qaSpatialNoImu: ['无可用姿态', 'No attitude'], qaSpatialImuHint: ['加速度校正倾角，偏航为相对估计。', 'Accel tilt, relative yaw.'],
+    qaSpatialSegments: ['丢失段 ({n})', 'Outages ({n})'], qaSpatialMore: ['更多', 'More'], qaSpatialGripColor: ['轨迹颜色代表夹爪开合度', 'Color = gripper angle'],
+    qaCamSeqCol: ['帧号/步进', 'Seq/Δ'], qaCamOffCol: ['偏差(ms)', 'Offset(ms)'], qaMaxSpanTrace: ['最大时间差', 'Max spread'],
+    qaBatchFolder: ['扫描文件夹', 'Scan folder'], qaBatchTar: ['批量 TAR', 'Batch TAR'], qaBatchCancel: ['停止', 'Stop'], qaBatchGrade: ['分级', 'Grade'],
+    qaBatchAllGrades: ['全部分级', 'All grades'], qaBatchAllLabels: ['全部标签', 'All labels'], qaBatchExportList: ['导出 JSON', 'Export JSON'],
+    qaBatchEpisode: ['会话', 'Episode'], qaBatchNote: ['备注', 'Note'], qaBatchEmpty: ['选择目录或批量 TAR，点击行打开。', 'Pick folder or TARs; click row to open.'],
+    qaBatchNoMatches: ['无匹配会话。', 'No matches.'], qaBatchRate: ['{name} · 合格率 {rate} · {pass}/{total}', '{name} · Pass {rate} · {pass}/{total}'],
+    qaBatchIssues: ['主要异常', 'Top issues'], qaBatchScanning: ['并行扫描 {done}/{total}', 'Scanning {done}/{total}'], qaBatchStopped: ['已停止。', 'Stopped.'],
+    qaBatchMissing: ['未找到帧清单。', 'No manifests found.'], qaBatchOpenEpisode: ['打开 {name}', 'Open {name}']
+  };
+
+  global.ViewerStrings = ViewerStrings;
+  global.TarReader = { readTar };
+  global.RecordingAnalysis = { parseCsv, readTiming, readSignals, alignChannels, lowerBound, csvText, positive };
+  global.RobotManifest = { bits, sensorFlags, defaults, loadThresholds, manifestEntry, run, cameraKey, lowerBound, nearest, mediaTime, annotationKey, rawAt, clock };
+  global.NeoteCore = { ROLES, resolveRole, isOverviewKey, isStereoSize, parseSessionMeta, $, $$, el, clamp, positive, safeFile, storeGet, storeSet, storeJson, storeSaveJson, safeBigIntDiff, MAX_POOL };
+})(globalThis);
