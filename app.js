@@ -26,7 +26,13 @@
     rate: 1, anchorT: 0, anchorAt: 0, lastUpd: 0, lastSync: 0, raf: 0, tiles: [], focus: null,
     busy: false, dragDepth: 0, toastTm: 0, audio: false, autoStart: false, qaFilter: 'all',
     thresholds: M.loadThresholds(), forcedIdx: null, loadTask: null, rescanTask: null,
-    hudIdx: -2, inspIdx: -2, inspAt: 0, tlW: 0, tlDur: 0, tlHover: -2, tlScrub: null, mosaicGen: 0
+    hudIdx: -2, hudAt: 0, inspIdx: -2, inspAt: 0, inspTm: 0, inspPool: null,
+    tlW: 0, tlDur: 0, tlHover: -2, tlScrub: null, tlRect: null, tlCursorX: NaN, mosaicGen: 0,
+    frameEngine: null, attachGen: 0, playGen: 0, snapGen: 0, bgSyncTm: 0, bgPrefetchTm: 0, roRaf: 0,
+    scrubPlay: false, scrubKey: null,
+    hold: { active: false, key: null, dir: 0, step: 1, desiredIdx: -1, renderedIdx: -1, rendering: false },
+    step: { inFlight: false, pendingIdx: -1 },
+    tr: { en: null, act: '', cur: '', frame: '', title: '', ratio: -1, focus: '' }
   };
   const clock = M.clock(), listeners = new Map(), downloads = new Map(), numFmts = new Map(), annStore = P.createAnnotationStore();
   const on = (ev, fn) => { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); return () => listeners.get(ev)?.delete(fn); };
@@ -139,9 +145,11 @@
       S.loadTask = null; ep.qa = r.summary; ep.qaError = null;
       if (!ep.annotation) ep.annotation = await annStore.get(ep);
       if (ac.signal.aborted || S.session !== ep) return;
-      S.dataset = r.dataset; S.forcedIdx = null; S.hudIdx = S.inspIdx = -2;
-      S.tiles.forEach(tl => { tl.mKey = M.cameraKey(S.dataset, tl.channel.key); });
+      S.dataset = r.dataset; S.forcedIdx = null; S.hudIdx = S.inspIdx = -2; S.inspPool = null;
+      for (const c of ep.channels) { c._mKeyData = S.dataset; c._mKey = M.cameraKey(S.dataset, c.key); }
+      S.tiles.forEach(tl => { tl.mKey = camKeyOf(tl.channel); });
       emit('data', r.dataset); publishClock(true); updateDuration(); renderSidebar(); renderQa(); drawTimeline();
+      if (!S.playing && !S.scrubPlay && clock.current.index >= 0) snapPausedFrame(clock.current.index, { syncVideosInBg: true, prefetchDir: -1 });
     } catch (e) { if (ac.signal.aborted || S.session !== ep) return; S.loadTask = null; ep.qaError = e.message || String(e); renderSidebar(); renderQa(); }
   }
   async function setMark(ep, mark, note = ep?.annotation?.note || '') {
@@ -149,13 +157,23 @@
     ep.annotation = { mark, note, updatedAt: new Date().toISOString() };
     renderQa(); renderSidebar(); emit('annotation', ep); await annStore.set(ep, ep.annotation);
   }
-  const seekFrame = (idx, o = {}) => { if (!S.dataset || idx < 0 || idx >= S.dataset.timeSec.length) return false; if (o.pause !== false) pause(); seek(M.mediaTime(S.dataset, idx), idx); return true; };
+  const seekFrame = (idx, o = {}) => {
+    if (!S.dataset || idx < 0 || idx >= S.dataset.timeSec.length) return false;
+    if (o.pause !== false) pause();
+    seek(M.mediaTime(S.dataset, idx), idx, o);
+    return true;
+  };
   const publishClock = (exact = false, idx) => { if (idx !== undefined) S.forcedIdx = idx; if (!S.dataset || !exact || (S.playing && idx == null)) S.forcedIdx = null; clock.publish(S.dataset, S.time, S.playing, exact, S.forcedIdx); };
-  const disposeVid = v => { v.pause(); v.removeAttribute('src'); v.load(); };
+  const stopRvfc = v => { if (v && v._rvfcId != null && typeof v.cancelVideoFrameCallback === 'function') { try { v.cancelVideoFrameCallback(v._rvfcId); } catch {} v._rvfcId = null; } };
+  const disposeVid = v => { stopRvfc(v); v.pause(); v.removeAttribute('src'); v.load(); };
   function releaseSession(s) {
-    S.loadTask?.abort(); S.loadTask = S.dataset = null;
+    S.loadTask?.abort(); S.loadTask = S.dataset = null; S.inspPool = null;
+    S.attachGen++; S.playGen++; S.snapGen++;
+    clearTimeout(S.bgSyncTm); S.bgSyncTm = 0; clearTimeout(S.bgPrefetchTm); S.bgPrefetchTm = 0; clearTimeout(S.inspTm); S.inspTm = 0;
+    S.hold.active = false; S.hold.rendering = false; S.step.inFlight = false; S.step.pendingIdx = -1;
+    if (S.frameEngine) { try { S.frameEngine.dispose(); } catch {} S.frameEngine = null; }
     downloads.forEach((tm, u) => { clearTimeout(tm); URL.revokeObjectURL(u); }); downloads.clear();
-    for (const c of s.channels) { if (c.video) disposeVid(c.video); if (c.rightVideo) disposeVid(c.rightVideo); if (c.url) URL.revokeObjectURL(c.url); c.video = c.rightVideo = c.url = null; }
+    for (const c of s.channels) { if (c.video) disposeVid(c.video); if (c.rightVideo) disposeVid(c.rightVideo); if (c.url) URL.revokeObjectURL(c.url); c.video = c.rightVideo = c.url = null; c._mKey = null; c._mKeyData = null; }
     if (s.batchFiles) { s.lazy = true; s.channels = []; s.signals = []; s._csvDone = false; s.meta = s.reference = s.alignment = null; }
     emit('release'); publishClock(true);
   }
@@ -196,6 +214,7 @@
     pause(); closeFocus(); if (S.session) { S.session.time = S.time; releaseSession(S.session); }
     plots.destroyLegacy();
     S.session = s; S.autoStart = initPlay; S.time = s?.time || 0; S.duration = 0; S.tiles = []; S.hudIdx = S.inspIdx = S.tlHover = -2;
+    S.tr.en = null; S.tr.ratio = -1; S.tr.cur = S.tr.frame = S.tr.title = S.tr.focus = '';
     $('cameraGrid').replaceChildren(); $('welcome').hidden = !!s; $('session').hidden = $('player').hidden = !s;
     updateCustomPanel(false); renderSidebar();
     if (!s) { $('frameInspector').hidden = true; $('qaInspectorBtn').setAttribute('aria-expanded', 'false'); drawTimeline(); emit('closed'); return; }
@@ -204,9 +223,10 @@
     $('episodeId').textContent = epId && epId !== s.title ? epId : ''; $('episodeId').hidden = !$('episodeId').textContent;
     $('columnSelect').value = s.columns; $('metadataPanel').open = false;
     for (const c of s.channels) { c.url = URL.createObjectURL(c.blob); c.video = createVideo(c, true); }
+    if (window.ViewerFrameEngine?.createController) S.frameEngine = window.ViewerFrameEngine.createController();
     $('legacyCharts').open = !s.manifest; $('legacyCharts').querySelector('summary').hidden = !s.manifest;
     updateDuration(); setView(initPlay ? (s.manifest ? 'linked' : 'cameras') : S.view);
-    renderChecks(); renderCards(); seek(S.time); activateManifest(s);
+    renderChecks(); renderCards(); seek(S.time); activateManifest(s); attachFrameEngine(s);
     if (initPlay && S.duration) { S.autoStart = false; play(); }
   }
 
@@ -280,8 +300,41 @@
   }
 
   /* ── Video, Camera Grid, Focus, Playback ───────────────────────────────── */
+  const camFps = ch => Math.max(ch?.hz || fps() || 60, 1);
+  const camKeyOf = ch => {
+    if (!S.dataset || !ch) return null;
+    if (ch._mKeyData !== S.dataset) { ch._mKeyData = S.dataset; ch._mKey = M.cameraKey(S.dataset, ch.key); }
+    return ch._mKey;
+  };
+  function drawStereoMirrors(ch) {
+    const v = ch?.video;
+    if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return;
+    const sw = Math.floor(v.videoWidth / 2), sh = v.videoHeight;
+    if (sw <= 0 || sh <= 0) return;
+    for (const tl of S.tiles) {
+      if (!tl.isMirror || tl.channel !== ch || !tl.mirrorCanvas || !tl.mirrorCtx) continue;
+      if (tl.wrap.classList.contains('precision-active')) continue;
+      if (tl.mirrorCanvas.width !== sw || tl.mirrorCanvas.height !== sh) { tl.mirrorCanvas.width = sw; tl.mirrorCanvas.height = sh; }
+      try { tl.mirrorCtx.drawImage(v, sw, 0, sw, sh, 0, 0, sw, sh); } catch {}
+    }
+  }
+  function ensureRvfc(v, ch) {
+    if (!v || typeof v.requestVideoFrameCallback !== 'function' || v._rvfcId != null) return;
+    const onFrame = (_now, meta) => {
+      v._rvfcId = null;
+      if (meta && Number.isFinite(meta.mediaTime)) {
+        v._rvfcTime = meta.mediaTime;
+        v._rvfcAt = performance.now();
+        v._rvfcFrames = meta.presentedFrames;
+      }
+      if (S.session?.split && isOverview(ch)) drawStereoMirrors(ch);
+      if (S.session?.channels.includes(ch) && (!v.paused || v.seeking || S.playing || S.scrubPlay)) ensureRvfc(v, ch);
+    };
+    try { v._rvfcId = v.requestVideoFrameCallback(onFrame); } catch {}
+  }
   function createVideo(ch, primary = false) {
-    const v = el('video', { muted: true, playsInline: true, preload: 'metadata', disablePictureInPicture: true, attrs: { 'aria-hidden': 'true' } });
+    const v = el('video', { muted: true, playsInline: true, preload: 'auto', disablePictureInPicture: true, attrs: { 'aria-hidden': 'true' } });
+    v._rvfcId = null; v._rvfcTime = null; v._rvfcAt = 0; v._rvfcFrames = 0; v._lastHardSeek = 0;
     v.addEventListener('loadedmetadata', () => {
       if (!S.session?.channels.includes(ch)) return;
       if (primary && ch.video === v) {
@@ -293,12 +346,19 @@
       if (S.focus?.video === v) updateFocusSize();
       if (activeMedia().some(x => x.video === v)) syncMedia(true);
     });
+    v.addEventListener('loadeddata', () => { if (S.session?.split && isOverview(ch)) drawStereoMirrors(ch); });
+    v.addEventListener('seeked', () => { if (S.session?.split && isOverview(ch)) drawStereoMirrors(ch); });
     v.addEventListener('error', () => { if (v.getAttribute('src') && !v._err) { v._err = true; syncMedia(); } });
     v.src = ch.url; return v;
   }
   const orientTile = tl => {
-    const tr = tfOf(tl.channel.key), css = 'scaleX(' + (tr.mirror ? -1 : 1) + ') rotate(' + (tr.rotate ? 180 : 0) + 'deg)';
-    tl.video.style.transform = css; tl.wrap.style.setProperty('--orientation', css);
+    const tr = tfOf(tl.channel.key);
+    const has = !!(tr.mirror || tr.rotate);
+    const css = has ? (tr.mirror ? 'scaleX(-1)' : '') + (tr.mirror && tr.rotate ? ' ' : '') + (tr.rotate ? 'rotate(180deg)' : '') : '';
+    if (!tl.isMirror && tl.video) tl.video.style.transform = css;
+    if (tl.mirrorCanvas) tl.mirrorCanvas.style.transform = css;
+    if (tl.precisionCanvas) tl.precisionCanvas.style.transform = css;
+    if (has) tl.wrap.style.setProperty('--orientation', css); else tl.wrap.style.removeProperty('--orientation');
     if (tl.rotB) { setPressed(tl.rotB, !!tr.rotate); setPressed(tl.mirB, !!tr.mirror); }
   };
   const updateStereo = () => {
@@ -323,19 +383,27 @@
     };
     const rotB = tool('rotate', '↻', 'qaRotate'), mirB = tool('mirror', '⇆', 'qaMirror'), res = el('span', { class: 'camera-res' });
     const exp = el('button', { class: 'icon-btn expand', html: icon('expand'), on: { click: () => openFocus(ch, eye) } }); describe(exp, t('focus', { name }));
-    if (eye === 'right' && !ch.rightVideo) ch.rightVideo = createVideo(ch);
-    const video = eye === 'right' ? ch.rightVideo : ch.video, status = el('div', { class: 'media-status', hidden: true }), hud = el('span', { class: 'frame-osd', hidden: true });
+    const isMirror = eye === 'right';
+    const mirrorCanvas = isMirror ? el('canvas', { class: 'stereo-mirror-canvas', attrs: { 'aria-hidden': 'true' } }) : null;
+    if (mirrorCanvas) { mirrorCanvas.style.cssText = 'width:100%;height:100%;display:block;object-fit:fill;'; }
+    const video = ch.video, status = el('div', { class: 'media-status', hidden: true }), hud = el('span', { class: 'frame-osd', hidden: true });
+    const precisionCanvas = el('canvas', { class: 'precision-canvas', attrs: { 'aria-hidden': 'true' } });
     const anomaly = el('button', { type: 'button', class: 'frame-alert', hidden: true, on: { click: () => {
-      $('frameInspector').hidden = false; $('qaInspectorBtn').setAttribute('aria-expanded', 'true'); S.inspIdx = -2; updateInspector(clock.current);
+      $('frameInspector').hidden = false; $('qaInspectorBtn').setAttribute('aria-expanded', 'true'); S.inspIdx = -2; updateInspector({ ...clock.current, exact: true });
       $$('.inspect-highlight', $('inspectCameraRows')).forEach(x => x.classList.remove('inspect-highlight'));
-      const r = [...$('inspectCameraRows').children].find(x => x.dataset.cameraKey === M.cameraKey(S.dataset, ch.key));
+      const r = [...$('inspectCameraRows').children].find(x => x.dataset.cameraKey === camKeyOf(ch));
       if (r) { r.classList.add('inspect-highlight'); r.scrollIntoView({ block: 'nearest' }); }
     } } });
-    const wrap = el('div', { class: 'media-frame' + (eye ? ' eye eye-' + eye : ''), on: { dblclick: () => openFocus(ch, eye) } }, el('div', { class: 'video-slot' }, video), status, hud, anomaly);
+    const slot = el('div', { class: 'video-slot' }, isMirror ? mirrorCanvas : video);
+    const wrap = el('div', { class: 'media-frame' + (eye ? ' eye eye-' + eye : ''), on: { dblclick: () => openFocus(ch, eye) } }, slot, precisionCanvas, status, hud, anomaly);
     const timing = el('div', { class: 'camera-foot' });
     const card = el('article', { class: 'camera-card ' + (isOverview(ch) ? (eye ? 'eye-card' : 'overview') : ch.group === 'main' ? 'main-camera' : 'tactile-camera'), dataset: eye ? { eye } : null },
       el('div', { class: 'camera-head' }, el('span', { class: 'camera-dot' }), el('h3', { text: name, title: name }), res, el('div', { class: 'camera-tools' }, rotB, mirB), exp), wrap, timing);
-    const tl = { card, channel: ch, eye, video, wrap, res, timing, status, hud, anomaly, rotB, mirB, mKey: M.cameraKey(S.dataset, ch.key), baseFoot: '' };
+    const tl = {
+      card, channel: ch, eye, video, isMirror, mirrorCanvas, mirrorCtx: mirrorCanvas ? mirrorCanvas.getContext('2d') : null,
+      precisionCanvas, wrap, res, timing, status, hud, anomaly, rotB, mirB,
+      mKey: camKeyOf(ch), baseFoot: '', statusKey: '', anomalyText: '', contactPct: null, lastFoot: '', lastHud: ''
+    };
     updateCardMeta(tl); orientTile(tl); return tl;
   }
   function renderCards() {
@@ -355,7 +423,11 @@
     $('chipAllCount').textContent = s.channels.length; const mn = s.channels.filter(c => c.group === 'main').length;
     $('chipMainCount').textContent = mn; $('chipTactileCount').textContent = s.channels.length - mn;
     $$('[data-filter]').forEach(b => setPressed(b, b.dataset.filter === s.filter)); $('customChip').classList.toggle('active', s.filter === 'custom');
-    updateStereo(); updateGrid(); updateSound(); syncMedia(true); S.hudIdx = -2; updateCameraHuds(clock.current); emit('tiles', tiles);
+    updateStereo(); updateGrid(); updateSound(); syncPrecisionTargets();
+    if (!S.playing && !S.scrubPlay && canUsePrecision()) snapPausedFrame(currentFrameIdx(), { syncVideosInBg: true });
+    else syncMedia(true);
+    if (s.split) s.channels.filter(isOverview).forEach(drawStereoMirrors);
+    S.hudIdx = -2; updateCameraHuds({ ...clock.current, exact: true }); emit('tiles', tiles);
   }
   function updateGrid() {
     if (!S.session || S.view === 'analysis') return;
@@ -387,56 +459,562 @@
     if (S.view === 'analysis') $('metricDuration').textContent = S.duration ? timeText(S.duration) : '—';
     emit('duration', S.duration);
   }
-  const activeMedia = () => { const c = S.view !== 'analysis' ? S.tiles : []; return S.focus ? [...c, S.focus] : c; };
-  const updateSound = () => { const act = activeMedia(), aud = S.audio ? S.focus || act.find(x => isOverview(x.channel)) || act[0] : null; S.tiles.forEach(x => { x.video.muted = aud?.video !== x.video; }); if (S.focus) S.focus.video.muted = aud?.video !== S.focus.video; setPressed($('primaryAudio'), S.audio); };
-  const localTime = (ch, sec, ex) => { if (ex != null && S.dataset) { const k = M.cameraKey(S.dataset, ch.key), p = k && S.dataset.camPtsSec[k][ex]; if (Number.isFinite(p)) { const base = p - S.dataset.camPtsOrigin[k]; return base < 0 ? base : base + Math.min(0.0005, 0.25 / Math.max(ch.hz || fps() || 60, 1)); } } return sec - offset(ch); };
-  function syncMedia(force = false) {
+  const activeMedia = () => S.focus ? [S.focus] : (S.view !== 'analysis' ? S.tiles.filter(t => !t.isMirror) : []);
+  const updateSound = () => { const act = activeMedia(), aud = S.audio ? S.focus || act.find(x => isOverview(x.channel)) || act[0] : null; S.tiles.forEach(x => { if (!x.isMirror) x.video.muted = aud?.video !== x.video; }); if (S.focus) S.focus.video.muted = aud?.video !== S.focus.video; setPressed($('primaryAudio'), S.audio); };
+
+  const currentFrameIdx = () => {
+    if (S.dataset) return clamp(S.forcedIdx ?? (clock.current.index >= 0 ? clock.current.index : M.nearest(S.dataset, S.time + S.dataset.timeSec[0])), 0, S.dataset.timeSec.length - 1);
+    const ref = S.session?.reference;
+    return Math.max(0, Math.round((S.time - (ref ? offset(ref) : 0)) * fps()));
+  };
+  const maxFrameIdx = () => S.dataset ? S.dataset.timeSec.length - 1 : Math.max(0, Math.round((S.duration - (S.session?.reference ? offset(S.session.reference) : 0)) * fps()) - 1);
+  const timeForFrameIdx = idx => S.dataset ? M.mediaTime(S.dataset, clamp(idx, 0, S.dataset.timeSec.length - 1)) : clamp((S.session?.reference ? offset(S.session.reference) : 0) + idx / fps(), 0, S.duration);
+
+  function camSampleIdx(ch, idx) {
+    if (S.dataset && idx != null && idx >= 0) {
+      const k = camKeyOf(ch);
+      if (k) {
+        const vfi = S.dataset.camVideoFrameIdx?.[k]?.[idx];
+        if (vfi != null && vfi >= 0) return vfi;
+        const p = S.dataset.camPtsSec[k]?.[idx];
+        if (Number.isFinite(p)) return Math.max(0, Math.round((p - S.dataset.camPtsOrigin[k]) * camFps(ch)));
+      }
+      return idx;
+    }
+    const sec = idx != null ? timeForFrameIdx(idx) : S.time;
+    return Math.max(0, Math.round((sec - offset(ch)) * camFps(ch)));
+  }
+  const floorIdx = (d, t) => { const v = d.timeSec; if (!v.length) return -1; const i = M.lowerBound(v, t); return i < v.length && v[i] === t ? i : Math.max(0, i - 1); };
+  function localTime(ch, sec, ex) {
+    if (S.dataset) {
+      const k = camKeyOf(ch);
+      if (k) {
+        const pts = S.dataset.camPtsSec[k], origin = S.dataset.camPtsOrigin[k];
+        if (ex != null && ex >= 0 && ex < pts.length) {
+          const p = pts[ex];
+          if (Number.isFinite(p)) {
+            const base = p - origin;
+            if (base < 0) return base;
+            let mid = 0.5 / camFps(ch);
+            if (ex + 1 < pts.length) { const nxt = pts[ex + 1] - origin; if (Number.isFinite(nxt) && nxt > base) mid = Math.min(mid, (nxt - base) * 0.5); }
+            return base + mid;
+          }
+        } else if (pts.length) {
+          const tAbs = sec + S.dataset.timeSec[0], i = floorIdx(S.dataset, tAbs), p = i >= 0 ? pts[i] : NaN;
+          if (Number.isFinite(p)) return (p - origin) + (tAbs - S.dataset.timeSec[i]);
+        }
+      }
+    }
+    return sec - offset(ch);
+  }
+  function frameIndexFromCamTime(ch, mediaTime) {
+    const d = S.dataset;
+    if (!d || !d.timeSec.length) return Math.max(0, Math.round((mediaTime + offset(ch)) * fps()));
+    const k = camKeyOf(ch), pts = k && d.camPtsSec[k];
+    if (!pts || !pts.length) return clamp(floorIdx(d, mediaTime + offset(ch) + d.timeSec[0]), 0, d.timeSec.length - 1);
+    const tgt = mediaTime + d.camPtsOrigin[k] + Math.min(0.002, 0.15 / camFps(ch));
+    let lo = 0, hi = pts.length - 1;
+    while (lo <= hi && !Number.isFinite(pts[lo])) lo++;
+    while (hi >= lo && !Number.isFinite(pts[hi])) hi--;
+    if (lo > hi) return clamp(floorIdx(d, mediaTime + offset(ch) + d.timeSec[0]), 0, d.timeSec.length - 1);
+    if (tgt < pts[lo]) return lo;
+    if (tgt >= pts[hi]) return hi;
+    let a = lo, b = hi;
+    while (a < b) { const m = (a + b + 1) >>> 1; if (Number.isFinite(pts[m]) && pts[m] <= tgt) a = m; else b = m - 1; }
+    return a;
+  }
+  function masterTimeFromCamTime(ch, mediaTime) {
+    const d = S.dataset;
+    if (!d || !d.timeSec.length) return clamp(mediaTime + offset(ch), 0, S.duration);
+    const i = frameIndexFromCamTime(ch, mediaTime), k = camKeyOf(ch), p = k && d.camPtsSec[k][i];
+    const frac = Number.isFinite(p) ? clamp(mediaTime - (p - d.camPtsOrigin[k]), 0, 0.05) : 0;
+    return clamp(M.mediaTime(d, i) + frac, 0, S.duration);
+  }
+
+  /* ── WebCodecs Precision Overlay Bridge (Layer 2) ──────────────────────── */
+  const canUsePrecision = () => !!(S.frameEngine && S.frameEngine.isReady());
+  function syncPrecisionTargets() {
+    if (!S.frameEngine || !S.session) return;
+    if (S.focus) {
+      for (const ch of S.session.channels) {
+        S.frameEngine.setTargets(ch.key, ch === S.focus.channel && S.focus.precisionCanvas ? [{ canvas: S.focus.precisionCanvas, crop: S.focus.eye || 'full' }] : []);
+      }
+      return;
+    }
+    const byKey = new Map();
+    for (const tl of S.tiles) {
+      if (!tl.precisionCanvas) continue;
+      let arr = byKey.get(tl.channel.key); if (!arr) { arr = []; byKey.set(tl.channel.key, arr); }
+      arr.push({ canvas: tl.precisionCanvas, crop: tl.eye || 'full' });
+    }
+    for (const ch of S.session.channels) S.frameEngine.setTargets(ch.key, byKey.get(ch.key) || []);
+  }
+  function setPrecisionActive(on, readyKeys = null) {
+    for (const tl of S.tiles) {
+      const act = !!on && !!tl.precisionCanvas && (!readyKeys || readyKeys.has(tl.channel.key));
+      tl.wrap.classList.toggle('precision-active', act);
+      if (tl.mirrorCanvas) tl.mirrorCanvas.style.visibility = act ? 'hidden' : '';
+    }
+    if (S.focus && S.focus.precisionCanvas) {
+      const act = !!on && (!readyKeys || readyKeys.has(S.focus.channel.key));
+      S.focus.media.classList.toggle('precision-active', act);
+      S.focus.precisionCanvas.style.display = act ? 'block' : 'none';
+      S.focus.video.style.visibility = act ? 'hidden' : '';
+    }
+  }
+  function buildFrameMap(idx) {
+    const map = Object.create(null), ready = new Set();
+    if (!S.frameEngine || !S.session) return { map, ready };
+    const list = S.focus ? [S.focus.channel] : S.tiles.filter(t => !t.isMirror).map(t => t.channel);
+    for (const ch of list) {
+      if (S.frameEngine.isReady(ch.key)) { map[ch.key] = camSampleIdx(ch, idx); ready.add(ch.key); }
+    }
+    return { map, ready };
+  }
+  async function attachFrameEngine(s) {
+    if (!S.frameEngine) return;
+    const gen = ++S.attachGen;
+    await Promise.allSettled(s.channels.map(ch =>
+      S.frameEngine.attach(ch.key, ch.blob, null, { maxDecodeWidth: isOverview(ch) ? 1280 : ch.group === 'main' ? 1280 : 640 })
+    ));
+    if (gen !== S.attachGen || S.session !== s) return;
+    syncPrecisionTargets();
+    if (!S.playing && !S.scrubPlay && canUsePrecision()) snapPausedFrame(currentFrameIdx(), { syncVideosInBg: false, prefetchDir: -1 });
+  }
+  function scheduleBgVideoSync(idx) {
+    clearTimeout(S.bgSyncTm);
+    S.bgSyncTm = setTimeout(() => {
+      S.bgSyncTm = 0;
+      if (!S.session || S.playing || S.scrubPlay || S.hold.active) return;
+      syncMedia(true, { idx, forceSeekAll: false });
+    }, 140);
+  }
+  function verifyVideoLanded(v, ch, idx, gen) {
+    if (!S.dataset || v._verifyBound === gen) return;
+    v._verifyBound = gen;
+    const onSeeked = () => {
+      if (gen !== S.snapGen || S.playing || S.scrubPlay || !S.dataset) return;
+      const check = mt => {
+        if (gen !== S.snapGen || S.playing || S.scrubPlay || !S.dataset) return;
+        const landed = frameIndexFromCamTime(ch, mt);
+        if (landed !== idx && Math.abs(landed - idx) <= 2) {
+          const dur = Number.isFinite(v.duration) ? v.duration : ch.duration;
+          const nudge = clamp(v.currentTime + (idx - landed) * (0.45 / camFps(ch)), 0, dur > 0 ? Math.max(0, dur - 0.001) : Infinity);
+          if (Math.abs(nudge - v.currentTime) > 1e-4) v.currentTime = nudge;
+        }
+      };
+      if (typeof v.requestVideoFrameCallback === 'function') {
+        try { v.requestVideoFrameCallback((_n, m) => check(Number.isFinite(m?.mediaTime) ? m.mediaTime : v.currentTime)); return; } catch {}
+      }
+      check(v.currentTime);
+    };
+    v.addEventListener('seeked', onSeeked, { once: true });
+  }
+  const cancelFrameWork = () => {
+    clearTimeout(S.bgPrefetchTm); S.bgPrefetchTm = 0;
+    if (!S.frameEngine) return;
+    try { typeof S.frameEngine.cancelWork === 'function' ? S.frameEngine.cancelWork() : S.frameEngine.resetDecoders?.(); } catch {}
+  };
+  async function snapPausedFrame(idx, { syncVideosInBg = true, prefetchDir = 0, forceSeekAll = false } = {}) {
     if (!S.session) return;
-    for (const { channel: ch, video: v, status: st, wrap } of activeMedia()) {
+    const gen = ++S.snapGen;
+    clearTimeout(S.bgPrefetchTm); S.bgPrefetchTm = 0;
+    const { map, ready } = buildFrameMap(idx);
+    if (ready.size > 0) {
+      let fallbackTm = 0;
+      if (forceSeekAll) {
+        fallbackTm = setTimeout(() => {
+          fallbackTm = 0;
+          if (gen === S.snapGen && !S.playing && !S.scrubPlay) syncMedia(true, { idx, forceSeekAll: true, snapGen: gen });
+        }, 180);
+      }
+      let res = await S.frameEngine.renderFrames(map);
+      if (fallbackTm) { clearTimeout(fallbackTm); fallbackTm = 0; }
+      if (gen !== S.snapGen || S.playing || S.scrubPlay) return;
+      if (res && !res.aborted && !res.exact) {
+        res = await S.frameEngine.renderFrames(map);
+        if (gen !== S.snapGen || S.playing || S.scrubPlay) return;
+      }
+      if (res && !res.aborted && res.exact) {
+        setPrecisionActive(true, ready);
+        if (prefetchDir) {
+          S.bgPrefetchTm = setTimeout(() => {
+            S.bgPrefetchTm = 0;
+            if (gen === S.snapGen && !S.playing && !S.scrubPlay && S.frameEngine) {
+              try { S.frameEngine.prefetchAdjacentGop(map, prefetchDir); } catch {}
+            }
+          }, 120);
+        }
+        for (const m of activeMedia()) {
+          if (!ready.has(m.channel.key)) syncSingleVideo(m, true, idx, forceSeekAll, gen);
+        }
+        if (syncVideosInBg) scheduleBgVideoSync(idx);
+        return;
+      }
+      if (res && res.aborted) return;
+    }
+    setPrecisionActive(false);
+    syncMedia(true, { idx, forceSeekAll, snapGen: gen });
+  }
+  function updateVideoStatus(m, sk, unavail) {
+    if (m.statusKey === sk) return;
+    m.statusKey = sk; m.status.hidden = !sk; m.status.textContent = sk ? t(sk) : '';
+    m.wrap.classList.toggle('unavailable', unavail);
+  }
+  function syncSingleVideo(m, force, idx, forceSeekAll = false, snapGen = 0) {
+    const { channel: ch, video: v } = m;
+    if (v._tactileSampling) return;
+    const isRun = S.playing || S.scrubPlay;
+    const loc = localTime(ch, S.time, !isRun ? (idx ?? S.forcedIdx) : null);
+    const dur = Number.isFinite(v.duration) ? v.duration : ch.duration;
+    const wait = loc < -0.001, fin = dur > 0 && loc >= dur, err = !!v.error;
+    const sk = err ? 'videoError' : wait ? 'beforeStart' : fin ? 'afterEnd' : v.readyState < 1 ? 'preparing' : '';
+    updateVideoStatus(m, sk, err || wait);
+    if (!err && v.readyState >= 1) {
+      const tgt = clamp(loc, 0, dur > 0 ? Math.max(0, dur - 0.001) : Math.max(0, loc));
+      const diff = Math.abs(v.currentTime - tgt);
+      const staleRvfc = forceSeekAll && v._rvfcTime != null && Math.abs(v._rvfcTime - tgt) > 0.006;
+      if (force) {
+        if (diff > 0.001 || forceSeekAll || staleRvfc) {
+          if (snapGen && idx != null) verifyVideoLanded(v, ch, idx, snapGen);
+          v.currentTime = (diff <= 0.0002 && staleRvfc) ? clamp(tgt + 0.0005, 0, dur > 0 ? Math.max(0, dur - 0.001) : tgt + 0.0005) : tgt;
+        }
+      } else if (!v.seeking && diff > 0.35 && performance.now() - (v._lastHardSeek || 0) >= 1000) {
+        v._lastHardSeek = performance.now(); v.currentTime = tgt;
+      }
+    }
+    if (!isRun || wait || fin || err) { if (!v.paused) v.pause(); }
+    else if (v.paused && !v._blocked && !v._starting) {
+      const rate = S.scrubPlay ? clamp(25 / fps(), 0.25, 0.5) : S.rate;
+      v.playbackRate = rate; v._starting = true; ensureRvfc(v, ch);
+      v.play().catch(e => { if (e.name === 'NotAllowedError' && (S.playing || S.scrubPlay)) { v._blocked = true; if (activeMedia().every(x => x.video._blocked || x.video.error)) { pause(); toast(t('videoBlocked'), true); } } }).finally(() => { v._starting = false; });
+    }
+  }
+  function syncMedia(force = false, opts = {}) {
+    if (!S.session) return;
+    const idx = opts.idx !== undefined ? opts.idx : (force && !S.playing && !S.scrubPlay ? (S.forcedIdx ?? (S.dataset ? clock.current.index : null)) : null);
+    for (const m of activeMedia()) syncSingleVideo(m, force, idx, !!opts.forceSeekAll, opts.snapGen || 0);
+  }
+  function pickMasterMedia(now = performance.now()) {
+    const act = activeMedia();
+    let best = null, bestScore = -1;
+    for (const m of act) {
+      const v = m.video;
+      if (!v || v.error || v._tactileSampling || v.readyState < 2) continue;
+      const fresh = v._rvfcTime != null && (now - v._rvfcAt) < 300;
+      const sc = (fresh ? 10 : 0) + (!v.paused && !v.seeking ? 4 : 0) + (isOverview(m.channel) ? 2 : 0) + (m.channel.group === 'main' ? 1 : 0);
+      if (sc > bestScore) { bestScore = sc; best = m; }
+    }
+    return best;
+  }
+  function estVideoTime(v, now, rate) {
+    if (v._rvfcTime != null && (now - v._rvfcAt) < 280) {
+      return v._rvfcTime + Math.min(0.05, Math.max(0, (now - v._rvfcAt) / 1000)) * (v.playbackRate || rate);
+    }
+    return v.currentTime;
+  }
+  function syncPlaybackPll(now, master) {
+    const baseRate = S.scrubPlay ? clamp(25 / fps(), 0.25, 0.5) : S.rate;
+    for (const m of activeMedia()) {
+      const { channel: ch, video: v } = m;
       if (v._tactileSampling) continue;
-      const loc = localTime(ch, S.time, force && !S.playing ? S.forcedIdx : null), dur = Number.isFinite(v.duration) ? v.duration : ch.duration;
-      const wait = loc < -0.001, fin = dur > 0 && loc >= dur, err = !!v.error, sk = err ? 'videoError' : wait ? 'beforeStart' : fin ? 'afterEnd' : v.readyState < 1 ? 'preparing' : '';
-      if (st.dataset.key !== sk) { st.dataset.key = sk; st.hidden = !sk; st.textContent = sk ? t(sk) : ''; wrap.classList.toggle('unavailable', err || wait); }
-      if (!err && v.readyState >= 1) { const tgt = clamp(loc, 0, dur > 0 ? Math.max(0, dur - 0.001) : Math.max(0, loc)); if ((force || !v.seeking) && Math.abs(v.currentTime - tgt) > (force ? 0.001 : 0.18)) v.currentTime = tgt; }
-      if (!S.playing || wait || fin || err) { if (!v.paused) v.pause(); }
-      else if (v.paused && !v._blocked && !v._starting) {
-        v.playbackRate = S.rate; v._starting = true;
-        v.play().catch(e => { if (e.name === 'NotAllowedError' && S.playing) { v._blocked = true; if (activeMedia().every(m => m.video._blocked || m.video.error)) { pause(); toast(t('videoBlocked'), true); } } }).finally(() => { v._starting = false; });
+      const loc = localTime(ch, S.time, null), dur = Number.isFinite(v.duration) ? v.duration : ch.duration;
+      const wait = loc < -0.001, fin = dur > 0 && loc >= dur, err = !!v.error;
+      const sk = err ? 'videoError' : wait ? 'beforeStart' : fin ? 'afterEnd' : v.readyState < 1 ? 'preparing' : '';
+      updateVideoStatus(m, sk, err || wait);
+      if (wait || fin || err) { if (!v.paused) v.pause(); continue; }
+      if (v.paused && !v._blocked && !v._starting && v.readyState >= 1) {
+        const tgt = clamp(loc, 0, dur > 0 ? Math.max(0, dur - 0.001) : Math.max(0, loc));
+        if (Math.abs(v.currentTime - tgt) > 0.06) v.currentTime = tgt;
+        v.playbackRate = baseRate; v._starting = true; ensureRvfc(v, ch);
+        v.play().catch(e => { if (e.name === 'NotAllowedError' && (S.playing || S.scrubPlay)) { v._blocked = true; if (activeMedia().every(x => x.video._blocked || x.video.error)) { pause(); toast(t('videoBlocked'), true); } } }).finally(() => { v._starting = false; });
+        continue;
+      }
+      if (v === master?.video) { if (Math.abs(v.playbackRate - baseRate) > 0.002) v.playbackRate = baseRate; continue; }
+      if (v.paused || v.seeking || v.readyState < 2) continue;
+      const tgt = clamp(loc, 0, dur > 0 ? Math.max(0, dur - 0.001) : Math.max(0, loc));
+      const drift = estVideoTime(v, now, baseRate) - tgt;
+      const absD = Math.abs(drift);
+      if (absD <= 0.010) {
+        if (Math.abs(v.playbackRate - baseRate) > 0.002) v.playbackRate = baseRate;
+      } else if (absD <= 0.350) {
+        const nextR = baseRate * clamp(1 - drift * 1.5, 0.90, 1.10);
+        if (Math.abs(v.playbackRate - nextR) > 0.003) v.playbackRate = nextR;
+      } else if (now - (v._lastHardSeek || 0) >= 1000) {
+        v._lastHardSeek = now; v.playbackRate = baseRate; v.currentTime = tgt;
       }
     }
   }
-  const curTime = () => S.playing ? clamp(S.anchorT + (performance.now() - S.anchorAt) * S.rate / 1000, 0, S.duration) : S.time;
+  const curTime = () => (S.playing || S.scrubPlay) ? clamp(S.anchorT + (performance.now() - S.anchorAt) * (S.scrubPlay ? clamp(25 / fps(), 0.25, 0.5) : S.rate) / 1000, 0, S.duration) : S.time;
   const clockAt = sec => { S.time = S.anchorT = sec; S.anchorAt = performance.now(); };
-  function seek(sec, mIdx = null) { clockAt(clamp(Number(sec) || 0, 0, S.duration)); publishClock(true, mIdx); syncMedia(true); renderTransport(); }
+  function waitReadyForPlay(v, timeoutMs = 350) {
+    if (!v || v.error || (v.readyState >= 3 && !v.seeking)) return Promise.resolve();
+    return new Promise(res => {
+      let done = false;
+      const fin = () => { if (done) return; done = true; clearTimeout(tm); ['canplay', 'seeked', 'error'].forEach(ev => v.removeEventListener(ev, chk)); res(); };
+      const chk = () => { if (v.error || (v.readyState >= 3 && !v.seeking)) fin(); };
+      const tm = setTimeout(fin, timeoutMs);
+      ['canplay', 'seeked', 'error'].forEach(ev => v.addEventListener(ev, chk));
+      chk();
+    });
+  }
+  function launchPlaybackBatch(startIdx, rate, gen) {
+    const act = activeMedia();
+    for (const m of act) {
+      const { channel: ch, video: v } = m;
+      v._blocked = false; v._lastHardSeek = 0;
+      const loc = localTime(ch, S.time, startIdx), dur = Number.isFinite(v.duration) ? v.duration : ch.duration;
+      const wait = loc < -0.001, fin = dur > 0 && loc >= dur;
+      if (!v.error && v.readyState >= 1 && !wait && !fin) {
+        const tgt = clamp(loc, 0, dur > 0 ? Math.max(0, dur - 0.001) : Math.max(0, loc));
+        if (Math.abs(v.currentTime - tgt) > 0.002) v.currentTime = tgt;
+      }
+    }
+    Promise.all(act.map(m => waitReadyForPlay(m.video, 350))).then(() => {
+      if (gen !== S.playGen || (!S.playing && !S.scrubPlay)) return;
+      setPrecisionActive(false);
+      clockAt(S.time);
+      for (const m of activeMedia()) {
+        const { channel: ch, video: v } = m;
+        const loc = localTime(ch, S.time, null), dur = Number.isFinite(v.duration) ? v.duration : ch.duration;
+        if (v.error || v._tactileSampling || loc < -0.001 || (dur > 0 && loc >= dur)) continue;
+        v.playbackRate = rate; v._starting = true; ensureRvfc(v, ch);
+        v.play().catch(e => { if (e.name === 'NotAllowedError' && (S.playing || S.scrubPlay)) { v._blocked = true; if (activeMedia().every(x => x.video._blocked || x.video.error)) { pause(); toast(t('videoBlocked'), true); } } }).finally(() => { v._starting = false; });
+      }
+      S.lastSync = performance.now();
+    });
+  }
+  function seek(sec, mIdx = null, opts = {}) {
+    const tSec = clamp(Number(sec) || 0, 0, S.duration);
+    const idx = mIdx != null ? mIdx : (S.dataset && !S.playing && !S.scrubPlay ? M.nearest(S.dataset, tSec + S.dataset.timeSec[0]) : null);
+    clockAt(tSec);
+    if (S.playing || S.scrubPlay) {
+      cancelFrameWork();
+      const gen = ++S.playGen;
+      publishClock(true, idx); renderTransport();
+      launchPlaybackBatch(idx, S.scrubPlay ? clamp(25 / fps(), 0.25, 0.5) : S.rate, gen);
+      return;
+    }
+    publishClock(true, idx); renderTransport();
+    if (idx != null && canUsePrecision()) {
+      S.hold.desiredIdx = idx; S.hold.renderedIdx = -1;
+      snapPausedFrame(idx, { syncVideosInBg: !opts.noBgSync, prefetchDir: opts.prefetchDir || 0 });
+    } else if (opts.coalesced && idx != null) {
+      queueVideoStep(idx);
+    } else {
+      syncMedia(true, { idx, forceSeekAll: false });
+    }
+  }
   function play() {
     if (!S.session || !S.duration || S.playing) return;
+    stopHold(false);
+    clearTimeout(S.bgSyncTm); S.bgSyncTm = 0;
+    cancelFrameWork();
     const { a, b, enabled } = S.session.loop;
-    clockAt(enabled && a !== null && b !== null && (S.time < a || S.time >= b) ? a : S.time >= S.duration - 0.001 ? 0 : S.time);
-    S.playing = true; activeMedia().forEach(m => { m.video._blocked = false; }); syncMedia(true); publishClock(true); renderTransport();
+    const startT = enabled && a !== null && b !== null && (S.time < a || S.time >= b) ? a : S.time >= S.duration - 0.001 ? 0 : S.time;
+    clockAt(startT);
+    const startIdx = S.dataset ? clamp(S.forcedIdx ?? M.nearest(S.dataset, startT + S.dataset.timeSec[0]), 0, S.dataset.timeSec.length - 1) : null;
+    S.playing = true; S.scrubPlay = false; S.snapGen++;
+    const gen = ++S.playGen;
+    publishClock(true); renderTransport();
+    launchPlaybackBatch(startIdx, S.rate, gen);
     S.lastSync = S.lastUpd = 0; S.raf = requestAnimationFrame(tick);
   }
-  function pause() { if (S.playing) S.time = curTime(); S.playing = false; cancelAnimationFrame(S.raf); activeMedia().forEach(m => m.video.pause()); publishClock(true); renderTransport(); }
+  function pause() {
+    if (!S.playing && !S.scrubPlay) return;
+    const now = performance.now(), master = pickMasterMedia(now);
+    const wasMaster = master && !master.video.error ? master : null;
+    const masterMediaT = wasMaster ? (wasMaster.video._rvfcTime != null && (now - wasMaster.video._rvfcAt) < 350 ? wasMaster.video._rvfcTime : wasMaster.video.currentTime) : null;
+    S.playGen++; S.playing = false; S.scrubPlay = false; S.scrubKey = null;
+    cancelAnimationFrame(S.raf);
+    for (const m of activeMedia()) { stopRvfc(m.video); if (!m.video.paused) m.video.pause(); m.video.playbackRate = S.rate; }
+    let idx = null;
+    if (S.dataset && S.dataset.timeSec.length) {
+      idx = wasMaster && Number.isFinite(masterMediaT)
+        ? clamp(frameIndexFromCamTime(wasMaster.channel, masterMediaT), 0, S.dataset.timeSec.length - 1)
+        : clamp(M.nearest(S.dataset, curTime() + S.dataset.timeSec[0]), 0, S.dataset.timeSec.length - 1);
+      clockAt(M.mediaTime(S.dataset, idx));
+    } else {
+      clockAt(wasMaster && Number.isFinite(masterMediaT) ? clamp(masterMediaT + offset(wasMaster.channel), 0, S.duration) : curTime());
+      idx = currentFrameIdx();
+    }
+    publishClock(true, S.dataset ? idx : null);
+    renderTransport();
+    snapPausedFrame(idx, { syncVideosInBg: true, prefetchDir: -1, forceSeekAll: true });
+  }
   function tick(now) {
-    if (!S.playing) return; S.time = curTime();
+    if (!S.playing && !S.scrubPlay) return;
+    const rate = S.scrubPlay ? clamp(25 / fps(), 0.25, 0.5) : S.rate;
+    const master = pickMasterMedia(now);
+    if (master && !master.video.paused && !master.video.seeking && master.video.readyState >= 2) {
+      const mT = estVideoTime(master.video, now, rate);
+      const mapped = masterTimeFromCamTime(master.channel, mT);
+      if (Number.isFinite(mapped) && (mapped >= S.time - 0.04 || Math.abs(mapped - S.time) > 0.25)) {
+        S.time = mapped; S.anchorT = mapped; S.anchorAt = now;
+      }
+    } else {
+      S.time = curTime();
+    }
     const { a, b, enabled } = S.session.loop;
-    if (enabled && a !== null && b !== null && S.time >= b) seek(a); else if (S.time >= S.duration) { pause(); seek(S.duration); return; }
-    if (now - S.lastSync > 145) { S.lastSync = now; syncMedia(); }
-    publishClock();
-    if (now - S.lastUpd > 45) { S.lastUpd = now; renderTransport(); }
+    if (!S.scrubPlay && enabled && a !== null && b !== null && S.time >= b) seek(a);
+    else if (S.time >= S.duration - 1e-4) { pause(); return; }
+    if (now - S.lastSync >= 80) { S.lastSync = now; syncPlaybackPll(now, master); }
+    publishClock(false);
+    renderTransport();
     S.raf = requestAnimationFrame(tick);
   }
+  const trIds = ['playBtn', 'focusPlay', 'prevBtn', 'nextBtn', 'frameBackBtn', 'frameFwdBtn', 'loopA', 'loopB', 'seek'];
   function renderTransport() {
-    const s = S.session, en = !!s && S.duration > 0, act = S.playing ? 'pause' : 'play';
-    ['playBtn', 'focusPlay', 'prevBtn', 'nextBtn', 'frameBackBtn', 'frameFwdBtn', 'loopA', 'loopB', 'seek'].forEach(id => { $(id).disabled = !en; });
-    ['playBtn', 'focusPlay'].forEach(id => { const b = $(id); if (b.dataset.action !== act) { b.dataset.action = act; b.innerHTML = icon(act); } describe(b, t(act)); });
-    $('curTime').textContent = timeText(S.time); $('seek').value = S.time; $('seek').style.setProperty('--elapsed', (S.duration ? S.time / S.duration * 100 : 0) + '%');
+    const s = S.session, en = !!s && S.duration > 0, act = S.playing ? 'pause' : 'play', c = S.tr;
+    if (c.en !== en) { c.en = en; for (const id of trIds) $(id).disabled = !en; }
+    if (c.act !== act) {
+      c.act = act;
+      for (const id of ['playBtn', 'focusPlay']) { const b = $(id); b.dataset.action = act; b.innerHTML = icon(act); describe(b, t(act)); }
+    }
+    const curTxt = timeText(S.time);
+    if (c.cur !== curTxt) { c.cur = curTxt; $('curTime').textContent = curTxt; }
+    const ratio = S.duration ? clamp(S.time / S.duration, 0, 1) : 0;
+    const qRatio = Math.round(ratio * 4000) / 4000;
+    if (c.ratio !== qRatio) {
+      c.ratio = qRatio;
+      $('seek').value = S.time;
+      const sf = $('scrubFill');
+      if (sf) sf.style.transform = 'scaleX(' + qRatio + ')';
+      else $('seek').style.setProperty('--elapsed', (qRatio * 100) + '%');
+    }
     if (!s) return;
     const d = S.dataset, pos = d ? clock.current.index : -1, ref = s.reference, tot = Math.round(ref.frames || (estDur(ref) || S.duration) * fps());
-    $('frameLabel').textContent = t('frameLabel', { now: number(d ? pos + 1 : Math.min(tot, Math.max(0, Math.floor((S.time - offset(ref)) * fps() + 1e-6) + 1)), 0), total: number(d?.timeSec.length ?? tot, 0) });
-    $('frameLabel').title = t('frameHint', { name: d ? '#' + d.frameIndex[pos] : number(fps(), 1) + ' fps' });
-    if (S.focus) $('focusTime').textContent = timeText(S.time) + ' / ' + timeText(S.duration);
+    const nowNum = d ? pos + 1 : Math.min(tot, Math.max(0, Math.floor((S.time - offset(ref)) * fps() + 1e-6) + 1));
+    const totNum = d ? d.timeSec.length : tot;
+    const fTxt = t('frameLabel', { now: String(nowNum), total: String(totNum) });
+    if (c.frame !== fTxt) { c.frame = fTxt; $('frameLabel').textContent = fTxt; }
+    const fTit = t('frameHint', { name: d ? '#' + d.frameIndex[pos] : fps().toFixed(1) + ' fps' });
+    if (c.title !== fTit) { c.title = fTit; $('frameLabel').title = fTit; }
+    if (S.focus) {
+      const fTime = curTxt + ' / ' + timeText(S.duration);
+      if (c.focus !== fTime) { c.focus = fTime; $('focusTime').textContent = fTime; }
+    }
   }
-  const stepFrame = dir => { if (!S.session) return; if (S.dataset) { seekFrame(clamp(clock.current.index + dir, 0, S.dataset.timeSec.length - 1)); return; } pause(); const st = offset(S.session.reference); seek(st + (Math.floor((S.time - st) * fps() + 1e-6) + dir) / fps()); };
+
+  /* ── Real-Time Single-Tap & Held-Key Frame Stepping (Layer 2 + Layer 1) ── */
+  function stepFrame(delta) {
+    if (!S.session) return;
+    if (S.playing || S.scrubPlay) pause();
+    const nextIdx = clamp(currentFrameIdx() + delta, 0, maxFrameIdx());
+    const pDir = delta < 0 ? -1 : 1;
+    if (S.dataset) seekFrame(nextIdx, { pause: false, coalesced: true, prefetchDir: pDir });
+    else seek(timeForFrameIdx(nextIdx), nextIdx, { coalesced: true, prefetchDir: pDir });
+  }
+  function queueVideoStep(idx) {
+    S.step.pendingIdx = idx;
+    if (S.step.inFlight) return;
+    pumpVideoStep();
+  }
+  function pumpVideoStep() {
+    if (!S.session || S.playing || S.scrubPlay || S.step.pendingIdx < 0) { S.step.inFlight = false; return; }
+    const idx = S.step.pendingIdx;
+    S.step.pendingIdx = -1;
+    S.step.inFlight = true;
+    const sec = timeForFrameIdx(idx);
+    clockAt(sec);
+    publishClock(true, S.dataset ? idx : null);
+    renderTransport();
+    const act = activeMedia(), waiters = [];
+    for (const m of act) {
+      const { channel: ch, video: v } = m;
+      if (v._tactileSampling || v.error || v.readyState < 1) continue;
+      const loc = localTime(ch, sec, idx), dur = Number.isFinite(v.duration) ? v.duration : ch.duration;
+      if (loc < -0.001 || (dur > 0 && loc >= dur)) continue;
+      const tgt = clamp(loc, 0, dur > 0 ? Math.max(0, dur - 0.001) : Math.max(0, loc));
+      if (Math.abs(v.currentTime - tgt) > 0.001) {
+        waiters.push(new Promise(res => {
+          let done = false;
+          const fin = () => { if (done) return; done = true; clearTimeout(tm); v.removeEventListener('seeked', fin); res(); };
+          const tm = setTimeout(fin, 200);
+          v.addEventListener('seeked', fin, { once: true });
+        }));
+        v.currentTime = tgt;
+      }
+    }
+    Promise.all(waiters).then(() => {
+      S.step.inFlight = false;
+      if (S.step.pendingIdx >= 0 && S.step.pendingIdx !== idx && !S.playing && !S.scrubPlay) pumpVideoStep();
+    });
+  }
+  async function pumpPrecisionStep() {
+    if (S.hold.rendering || !S.session || S.playing || S.scrubPlay) return;
+    S.hold.rendering = true;
+    try {
+      while (S.session && !S.playing && !S.scrubPlay && S.hold.desiredIdx >= 0 && S.hold.desiredIdx !== S.hold.renderedIdx) {
+        const idx = S.hold.desiredIdx;
+        const { map, ready } = buildFrameMap(idx);
+        if (!ready.size) break;
+        const res = await S.frameEngine.renderFrames(map);
+        if (!S.session || S.playing || S.scrubPlay) break;
+        if (res && !res.aborted && res.exact) {
+          S.hold.renderedIdx = idx;
+          setPrecisionActive(true, ready);
+          clockAt(timeForFrameIdx(idx));
+          publishClock(true, S.dataset ? idx : null);
+          renderTransport();
+          if (S.hold.dir) { try { S.frameEngine.prefetchAdjacentGop(map, S.hold.dir < 0 ? -1 : 1); } catch {} }
+        } else {
+          break;
+        }
+      }
+    } finally {
+      S.hold.rendering = false;
+      if (S.session && !S.playing && !S.scrubPlay && !S.hold.active && S.hold.desiredIdx >= 0) {
+        scheduleBgVideoSync(S.hold.desiredIdx);
+      }
+    }
+  }
+  function startScrubPlay(key) {
+    if (!S.session || !S.duration || S.scrubPlay) return;
+    if (S.time >= S.duration - 0.001) return;
+    clearTimeout(S.bgSyncTm); S.bgSyncTm = 0;
+    cancelFrameWork();
+    S.scrubPlay = true; S.scrubKey = key; S.snapGen++;
+    const gen = ++S.playGen, rate = clamp(25 / fps(), 0.25, 0.5);
+    const startIdx = S.dataset ? currentFrameIdx() : null;
+    launchPlaybackBatch(startIdx, rate, gen);
+    S.lastSync = S.lastUpd = 0; S.raf = requestAnimationFrame(tick);
+  }
+  function handleStepKey(e, dir, step) {
+    if (!S.session) return;
+    if (!e.repeat) {
+      if (S.playing || S.scrubPlay) pause();
+      S.hold.active = false; S.hold.key = e.key; S.hold.dir = dir; S.hold.step = step;
+      stepFrame(dir * step);
+      return;
+    }
+    if (S.playing && !S.scrubPlay) pause();
+    if (canUsePrecision()) {
+      const base = S.hold.active && S.hold.desiredIdx >= 0 ? S.hold.desiredIdx : currentFrameIdx();
+      S.hold.active = true; S.hold.key = e.key; S.hold.dir = dir; S.hold.step = step;
+      S.hold.desiredIdx = clamp(base + dir * step, 0, maxFrameIdx());
+      clearTimeout(S.bgSyncTm); S.bgSyncTm = 0;
+      pumpPrecisionStep();
+      return;
+    }
+    // Layer 1 fallback: smooth forward scrub-play for held ArrowRight (step=1); coalesced seek-on-settle for backward / Shift
+    if (dir === 1 && step === 1) {
+      startScrubPlay(e.key);
+    } else {
+      const base = S.step.pendingIdx >= 0 ? S.step.pendingIdx : currentFrameIdx();
+      S.hold.active = true; S.hold.key = e.key; S.hold.dir = dir; S.hold.step = step;
+      queueVideoStep(clamp(base + dir * step, 0, maxFrameIdx()));
+    }
+  }
+  function stopHold(syncAfter = true) {
+    const wasHold = S.hold.active, wasScrub = S.scrubPlay;
+    S.hold.active = false; S.hold.key = null;
+    if (wasScrub) { pause(); return; }
+    if (wasHold && syncAfter && S.session && !S.playing) {
+      if (S.hold.desiredIdx >= 0 && !S.hold.rendering) scheduleBgVideoSync(S.hold.desiredIdx);
+      S.inspIdx = -2; updateInspector({ ...clock.current, exact: true });
+    }
+  }
   function renderLoop() {
     const { a, b, enabled } = S.session?.loop || { a: null, b: null, enabled: false };
     setPressed($('loopA'), a !== null); setPressed($('loopB'), b !== null);
@@ -456,15 +1034,30 @@
 
   function openFocus(ch, eye) {
     if (!ch || $('focusDialog').open) return;
-    const video = createVideo(ch), media = el('div', { class: 'focus-media' + (eye ? ' eye eye-' + eye : '') }, video), status = el('div', { class: 'media-status', hidden: true });
+    for (const tl of S.tiles) if (!tl.isMirror && !tl.video.paused) { stopRvfc(tl.video); tl.video.pause(); }
+    const video = createVideo(ch), precisionCanvas = el('canvas', { class: 'precision-canvas', attrs: { 'aria-hidden': 'true' } });
+    precisionCanvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;display:none;';
+    const media = el('div', { class: 'focus-media' + (eye ? ' eye eye-' + eye : '') }, video, precisionCanvas), status = el('div', { class: 'media-status', hidden: true });
     $('focusStage').replaceChildren(media, status); $('focusStage').classList.toggle('boost-main', ch.group === 'main');
-    S.focus = { channel: ch, eye, video, media, status, wrap: $('focusStage'), zoom: 'fit', tx: 0, ty: 0, pan: null };
+    S.focus = { channel: ch, eye, video, precisionCanvas, media, status, statusKey: '', wrap: $('focusStage'), zoom: 'fit', tx: 0, ty: 0, pan: null };
     orientTile(S.focus); $('focusName').textContent = label(ch) + (eye ? ' · ' + t(eye === 'left' ? 'eyeLeft' : 'eyeRight') : '');
     $$('#focusZoom button').forEach(b => setPressed(b, b.dataset.zoom === 'fit'));
-    $('focusDialog').showModal(); updateSound(); $('focusClose').focus(); updateFocusSize(); renderTransport(); syncMedia(true);
+    $('focusDialog').showModal(); updateSound(); $('focusClose').focus(); updateFocusSize(); renderTransport(); syncPrecisionTargets();
+    if (S.playing) launchPlaybackBatch(S.dataset ? currentFrameIdx() : null, S.rate, ++S.playGen);
+    else if (canUsePrecision()) snapPausedFrame(currentFrameIdx(), { syncVideosInBg: true });
+    else syncMedia(true);
   }
   function closeFocus() {
-    if (S.focus) { disposeVid(S.focus.video); S.focus = null; updateSound(); $('focusStage').replaceChildren(); $('focusStage').classList.remove('unavailable', 'dragging', 'boost-main'); }
+    if (S.focus) {
+      disposeVid(S.focus.video); S.focus = null; updateSound();
+      $('focusStage').replaceChildren(); $('focusStage').classList.remove('unavailable', 'dragging', 'boost-main');
+      syncPrecisionTargets();
+      if (S.session) {
+        if (S.playing) launchPlaybackBatch(S.dataset ? currentFrameIdx() : null, S.rate, ++S.playGen);
+        else if (canUsePrecision()) snapPausedFrame(currentFrameIdx(), { syncVideosInBg: true });
+        else syncMedia(true);
+      }
+    }
     if ($('focusDialog').open) $('focusDialog').close();
   }
   function updateFocusSize() {
@@ -478,20 +1071,43 @@
   }
 
   /* ── Camera HUDs, 4-Track Timeline, Zero-Parse Diagnosis & Inspector ───── */
-  const updateTileContact = (k, pct) => S.tiles.forEach(tl => { if (tl.channel.key === k && tl.baseFoot) tl.timing.textContent = tl.baseFoot + (pct != null ? ' · ' + t('qaContact') + ' ' + pct + '%' : ''); });
+  const updateTileContact = (k, pct) => {
+    for (const tl of S.tiles) {
+      if (tl.channel.key !== k) continue;
+      tl.contactPct = pct;
+      if (tl.baseFoot) {
+        const txt = tl.baseFoot + (pct != null ? ' · ' + t('qaContact') + ' ' + pct + '%' : '');
+        if (tl.lastFoot !== txt) { tl.lastFoot = txt; tl.timing.textContent = txt; }
+      }
+    }
+  };
   function updateCameraHuds(f) {
-    if (f.index === S.hudIdx) return; S.hudIdx = f.index;
     const { index: i, data: d } = f;
+    const exact = !!f.exact || !f.playing;
+    if (i === S.hudIdx && !exact) return;
+    const now = performance.now();
+    const doText = exact || (now - S.hudAt >= 83);
+    S.hudIdx = i;
+    if (doText) S.hudAt = now;
+    const fNum = d && i >= 0 ? d.frameIndex[i] : -1;
     for (const tl of S.tiles) {
       const k = tl.mKey, ok = i >= 0 && !!k, al = ok ? (d.camSyntheticMask[k][i] ? 'SYNTHETIC' : d.camJumpMask[k][i] ? 'SEQ JUMP' : '') : '';
-      if (tl.card.dataset.anomaly !== al) { tl.card.dataset.anomaly = al; tl.anomaly.hidden = !al; tl.anomaly.textContent = al; }
+      if (tl.anomalyText !== al) { tl.anomalyText = al; tl.card.dataset.anomaly = al; tl.anomaly.hidden = !al; tl.anomaly.textContent = al; }
+      if (!doText) continue;
       if (ok) {
         const off = d.camOffsetMs[k][i], seq = d.camSeqValid[k][i] ? d.camSeq[k][i] >>> 0 : '—', dlt = d.camDeltaValid[k][i] ? ' (+' + d.camDeltaSeq[k][i] + ')' : '';
-        tl.baseFoot = 'Δt: ' + (Number.isFinite(off) ? (off > 0 ? '+' : '') + number(off, 2) : '—') + ' ms · seq: ' + seq + dlt;
-        tl.timing.textContent = tl.baseFoot + (tl.card.dataset.contact !== undefined ? ' · ' + t('qaContact') + ' ' + tl.card.dataset.contact + '%' : '');
+        const off2 = Number.isFinite(off) ? (off > 0 ? '+' : '') + off.toFixed(2) : '—';
+        tl.baseFoot = 'Δt: ' + off2 + ' ms · seq: ' + seq + dlt;
+        const foot = tl.baseFoot + (tl.contactPct != null ? ' · ' + t('qaContact') + ' ' + tl.contactPct + '%' : '');
+        if (tl.lastFoot !== foot) { tl.lastFoot = foot; tl.timing.textContent = foot; }
         tl.timing.classList.toggle('signal-warning', !!d.camJumpMask[k][i]);
-        tl.hud.hidden = !prefs.osd; if (prefs.osd) tl.hud.textContent = 'seq:' + seq + ' | Δt:' + (Number.isFinite(off) ? number(off, 3) : '—') + ' ms';
-      } else tl.hud.hidden = true;
+        const showHud = !!prefs.osd;
+        if (tl.hud.hidden === showHud) tl.hud.hidden = !showHud;
+        if (showHud) {
+          const hudTxt = '#' + fNum + ' · seq:' + seq + ' | Δt:' + (Number.isFinite(off) ? off.toFixed(3) : '—') + ' ms';
+          if (tl.lastHud !== hudTxt) { tl.lastHud = hudTxt; tl.hud.textContent = hudTxt; }
+        }
+      } else if (!tl.hud.hidden) { tl.hud.hidden = true; }
     }
   }
   const reasonText = mask => MASK_LBL.filter(([bit]) => (mask & bit) && !(bit === B.SYNC_WARN && (mask & B.SYNC_FAIL))).map(([, k]) => t(k)).join(' · ');
@@ -520,7 +1136,7 @@
     const d = S.dataset, qa = S.session?.qa, cv = $('qaTimeline'), vis = !!d?.timeline?.length && !!qa;
     $('qaTimelineBand').hidden = $('qaAnomalyControls').hidden = !vis;
     if (!vis) { cv.width = cv.height = S.tlW = 0; return; }
-    S.tlW = cv.clientWidth; S.tlDur = Math.max(S.duration, qa.duration); if (!S.tlW || !S.tlDur) return;
+    S.tlW = cv.clientWidth; S.tlDur = Math.max(S.duration, qa.duration); S.tlRect = null; S.tlCursorX = NaN; if (!S.tlW || !S.tlDur) return;
     const dpr = Math.min(2, devicePixelRatio || 1); cv.width = Math.round(S.tlW * dpr); cv.height = Math.round(32 * dpr);
     const ctx = cv.getContext('2d'), cols = d.timeline.length / 4, fw = cv.width * qa.duration / S.tlDur;
     ctx.clearRect(0, 0, cv.width, cv.height);
@@ -536,62 +1152,120 @@
     }
     moveTlCursor(clock.current);
   }
-  const moveTlCursor = f => { if (S.tlW && S.tlDur) $('qaTimelineCursor').style.transform = 'translateX(' + clamp(S.tlW * f.time / S.tlDur, 0, S.tlW - 1) + 'px)'; };
-  const fillDl = (id, ps) => $(id).replaceChildren(...ps.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: fmt(v) })]));
+  const moveTlCursor = f => {
+    if (!S.tlW || !S.tlDur) return;
+    const x = Math.round(clamp(S.tlW * f.time / S.tlDur, 0, S.tlW - 1) * 2) / 2;
+    if (x !== S.tlCursorX) { S.tlCursorX = x; $('qaTimelineCursor').style.transform = 'translateX(' + x + 'px)'; }
+  };
+  const setText = (node, val) => { const s = String(val); if (node._t !== s) { node._t = s; node.textContent = s; } };
+  const setClass = (node, cls) => { if (node._c !== cls) { node._c = cls; node.className = cls; } };
+  function syncDlPool(host, pool, pairs) {
+    while (pool.length < pairs.length) { const dt = el('dt'), dd = el('dd'); host.append(dt, dd); pool.push({ dt, dd }); }
+    for (let j = 0; j < pool.length; j++) {
+      const on = j < pairs.length, row = pool[j];
+      row.dt.hidden = row.dd.hidden = !on;
+      if (on) { setText(row.dt, pairs[j][0]); setText(row.dd, fmt(pairs[j][1])); }
+    }
+  }
+  function ensureInspectorPool(d) {
+    const key = prefs.lang + ':' + d.cameraKeys.join(',');
+    if (S.inspPool && S.inspPool.d === d && S.inspPool.key === key) return S.inspPool;
+    const syncEl = $('inspectSync'), clkEl = $('inspectClock'), camEl = $('inspectCameraRows'), sensEl = $('inspectSensors'), poseEl = $('inspectPoses');
+    syncEl.replaceChildren(); clkEl.replaceChildren(); camEl.replaceChildren(); sensEl.replaceChildren(); poseEl.replaceChildren();
+    const camRows = d.cameraKeys.map(k => {
+      const th = el('th', { text: camLabel(d, k), title: k });
+      const seqTd = el('td'), offVal = document.createTextNode(''), mk = el('i'), bar = el('span', { class: 'inspect-offset-bar' }, mk), offTd = el('td', {}, offVal, bar), stTd = el('td');
+      const tr = el('tr', { dataset: { cameraKey: k } }, th, seqTd, offTd, stTd);
+      const detTd = el('td', { colSpan: 4 }), detTr = el('tr', { class: 'detail', hidden: true }, detTd);
+      camEl.append(tr, detTr);
+      return { k, seqTd, offTd, offVal, bar, mk, stTd, detTr, detTd };
+    });
+    const sensCards = ['umi_left', 'umi_right', 'IMU'].map(nm => {
+      const title = nm === 'umi_left' ? t('qaLeftGripName') : nm === 'umi_right' ? t('qaRightGripName') : nm;
+      const dl = el('dl'), box = el('div', { class: 'inspect-sensor' }, el('strong', { text: title }), dl);
+      sensEl.append(box);
+      return { nm, dl, rows: [] };
+    });
+    S.inspPool = { d, key, sync: [], clk: [], poses: [], camRows, sensCards, diagKey: '' };
+    return S.inspPool;
+  }
   function updateInspector(f) {
     if ($('frameInspector').hidden) return;
-    const i = f.index, d = f.data, ex = f.exact || !f.playing, now = performance.now();
-    if ((i === S.inspIdx && !ex) || (!ex && now - S.inspAt < 66)) return;
+    const i = f.index, d = f.data, now = performance.now();
+    if (S.hold.active) {
+      if (!S.inspTm) S.inspTm = setTimeout(() => { S.inspTm = 0; updateInspector({ ...clock.current, exact: true }); }, 50);
+      return;
+    }
+    const ex = f.exact || !f.playing;
+    if ((i === S.inspIdx && !ex) || (!ex && now - S.inspAt < 200)) return;
     S.inspIdx = i; S.inspAt = now; $('inspectEmpty').hidden = i >= 0; $('inspectBody').hidden = i < 0; if (i < 0) return;
+    const pool = ensureInspectorPool(d);
     const raw = clock.raw(), sq = raw.sync_quality || {}, qa = S.session?.qa;
-    $('inspectIndex').textContent = '#' + d.frameIndex[i] + ' · ' + timeText(M.mediaTime(d, i), 3);
-    $('inspectReasons').textContent = reasonText(d.frameAnomalyBitmask[i]) || '—';
-    const diag = diagnoseTyped(d, i), okTxt = Number.isFinite(d.rawSpanMs[i]) ? t('qaHealthySpan', { span: number(d.rawSpanMs[i], 3) }) : t('qaHealthy');
-    $('inspectDiagnosis').replaceChildren(...(diag.length ? diag : [okTxt]).map(s => el('li', { text: s })));
+    setText($('inspectIndex'), '#' + d.frameIndex[i] + ' · ' + timeText(M.mediaTime(d, i), 3));
+    setText($('inspectReasons'), reasonText(d.frameAnomalyBitmask[i]) || '—');
+    const diag = diagnoseTyped(d, i), okTxt = Number.isFinite(d.rawSpanMs[i]) ? t('qaHealthySpan', { span: d.rawSpanMs[i].toFixed(3) }) : t('qaHealthy');
+    const diagList = diag.length ? diag : [okTxt], dk = diagList.join('\n');
+    if (pool.diagKey !== dk) { pool.diagKey = dk; $('inspectDiagnosis').replaceChildren(...diagList.map(s => el('li', { text: s }))); }
     let loK = null, hiK = null, loV = Infinity, hiV = -Infinity;
     const offs = [];
     for (const k of d.cameraKeys) { const v = d.camOffsetMs[k][i]; if (Number.isFinite(v)) { offs.push(v); if (v < loV) { loV = v; loK = k; } if (v > hiV) { hiV = v; hiK = k; } } }
     const expD = C.safeBigIntDiff(raw.exposure_midpoint_monotonic_ns, raw.sensor_target_monotonic_ns), isUvc = sq.sync_clock === 'uvc_pts_scr';
-    const syncRows = [[t('qaSyncSpan'), number(d.rawSpanMs[i], 3) + ' ms']];
-    if (offs.length >= 2) syncRows.push([t('qaSpanRange'), camLabel(d, loK) + ' ' + number(loV, 3) + ' → ' + camLabel(d, hiK) + ' ' + number(hiV, 3) + ' ms']);
-    syncRows.push([isUvc ? '≤' + (qa?.syncLimitMs || 5) + 'ms' : t('qaWithin'), isUvc ? ((sq.within_sync_limit ?? sq.within_10ms) ? t('qaStateNormal') : t('qaSyncCritical')) : fmt(sq.within_1ms) + '/' + fmt(sq.within_sync_limit ?? sq.within_10ms)], [t('qaHardware'), isUvc ? t('qaClockUvc') : sq.hardware_trigger_verified ? t('qaHardwareYes') : t('qaHardwareNo')], [t('qaExposure'), Number.isFinite(expD) ? number(expD / 1e6, 3) : null], [t('qaGroupValid'), raw.camera_group_valid === true ? t('qaStateNormal') : raw.camera_group_valid === false ? t('qaCamera') : null]);
-    fillDl('inspectSync', syncRows);
-    fillDl('inspectClock', [['sync_clock', sq.sync_clock], ['device_span_ns', sq.device_span_ns], ['required_span_ns', sq.required_span_ns], ['raw_span_ns', sq.raw_span_ns], ['source_span_ns', sq.source_span_ns], ['within_1ms', sq.within_1ms], ['within_10ms', sq.within_10ms], ['time_basis', sq.time_basis], ['sensor_target_basis', sq.sensor_target_basis], ['selector_fps', raw.selector_fps], ['group_index', raw.group_index], ['exposure_midpoint_ns', raw.exposure_midpoint_monotonic_ns], ['sensor_target_ns', raw.sensor_target_monotonic_ns]]);
-    const maxA = Math.max(1, ...offs.map(Math.abs)), mnO = loV, mxO = hiV, rows = [];
-    for (const k of d.cameraKeys) {
-      const cam = raw.cameras?.[k], dl = d.camDeltaValid[k][i] ? d.camDeltaSeq[k][i] : null, off = d.camOffsetMs[k][i];
+    const syncRows = [[t('qaSyncSpan'), (Number.isFinite(d.rawSpanMs[i]) ? d.rawSpanMs[i].toFixed(3) : '—') + ' ms']];
+    if (offs.length >= 2) syncRows.push([t('qaSpanRange'), camLabel(d, loK) + ' ' + loV.toFixed(3) + ' → ' + camLabel(d, hiK) + ' ' + hiV.toFixed(3) + ' ms']);
+    syncRows.push([isUvc ? '≤' + (qa?.syncLimitMs || 5) + 'ms' : t('qaWithin'), isUvc ? ((sq.within_sync_limit ?? sq.within_10ms) ? t('qaStateNormal') : t('qaSyncCritical')) : fmt(sq.within_1ms) + '/' + fmt(sq.within_sync_limit ?? sq.within_10ms)], [t('qaHardware'), isUvc ? t('qaClockUvc') : sq.hardware_trigger_verified ? t('qaHardwareYes') : t('qaHardwareNo')], [t('qaExposure'), Number.isFinite(expD) ? (expD / 1e6).toFixed(3) : null], [t('qaGroupValid'), raw.camera_group_valid === true ? t('qaStateNormal') : raw.camera_group_valid === false ? t('qaCamera') : null]);
+    syncDlPool($('inspectSync'), pool.sync, syncRows);
+    syncDlPool($('inspectClock'), pool.clk, [['sync_clock', sq.sync_clock], ['device_span_ns', sq.device_span_ns], ['required_span_ns', sq.required_span_ns], ['raw_span_ns', sq.raw_span_ns], ['source_span_ns', sq.source_span_ns], ['within_1ms', sq.within_1ms], ['within_10ms', sq.within_10ms], ['time_basis', sq.time_basis], ['sensor_target_basis', sq.sensor_target_basis], ['selector_fps', raw.selector_fps], ['group_index', raw.group_index], ['exposure_midpoint_ns', raw.exposure_midpoint_monotonic_ns], ['sensor_target_ns', raw.sensor_target_monotonic_ns]]);
+    const maxA = Math.max(1, ...offs.map(Math.abs)), mnO = loV, mxO = hiV;
+    for (const r of pool.camRows) {
+      const k = r.k, cam = raw.cameras?.[k], dl = d.camDeltaValid[k][i] ? d.camDeltaSeq[k][i] : null, off = d.camOffsetMs[k][i];
       const st = !cam ? t(d.camPresent?.[k] ? 'qaNoFrame' : 'qaUnconfigured') : cam.synthetic ? t('qaSyntheticShort') : d.camJumpMask[k][i] ? t(dl === 0 ? 'qaRepeat' : 'qaJump') : t('qaStateNormal');
       const warnSt = st !== t('qaStateNormal') && st !== t('qaUnconfigured');
-      const oTd = el('td', { text: number(off, 3), class: offs.length > 1 && (off === mnO || off === mxO) ? 'warning' : '' });
-      if (Number.isFinite(off)) { const mk = el('i'); mk.style.left = (50 + 48 * off / maxA) + '%'; oTd.append(el('span', { class: 'inspect-offset-bar' }, mk)); }
-      rows.push(el('tr', { dataset: { cameraKey: k } }, el('th', { text: camLabel(d, k), title: k }), el('td', { text: fmt(d.camSeqValid[k][i] ? d.camSeq[k][i] >>> 0 : null) + '/' + fmt(dl), class: d.camJumpMask[k][i] ? 'warning' : '' }), oTd, el('td', { text: st, class: warnSt ? 'warning' : '' })));
+      setText(r.seqTd, fmt(d.camSeqValid[k][i] ? d.camSeq[k][i] >>> 0 : null) + '/' + fmt(dl));
+      setClass(r.seqTd, d.camJumpMask[k][i] ? 'warning' : '');
+      const offStr = Number.isFinite(off) ? off.toFixed(3) : '—';
+      if (r.offVal.nodeValue !== offStr) r.offVal.nodeValue = offStr;
+      setClass(r.offTd, offs.length > 1 && (off === mnO || off === mxO) ? 'warning' : '');
+      r.bar.hidden = !Number.isFinite(off);
+      if (Number.isFinite(off)) r.mk.style.left = (50 + 48 * off / maxA).toFixed(1) + '%';
+      setText(r.stTd, st); setClass(r.stTd, warnSt ? 'warning' : '');
       const ext = ['reason', 'duplication_source_seq', 'video_frame_index'].filter(x => cam?.[x] != null && (x !== 'video_frame_index' || cam?.synthetic));
-      if (ext.length) rows.push(el('tr', { class: 'detail' }, el('td', { colSpan: 4, text: ext.map(x => x + ': ' + cam[x]).join(' · ') })));
+      r.detTr.hidden = !ext.length;
+      if (ext.length) setText(r.detTd, ext.map(x => x + ': ' + cam[x]).join(' · '));
     }
-    $('inspectCameraRows').replaceChildren(...rows);
-    $('inspectSensors').replaceChildren(...[['umi_left', raw.grippers?.umi_left, d.grippers.umi_left, S.thresholds.gripperMs, qa?.gripLeftEnabled], ['umi_right', raw.grippers?.umi_right, d.grippers.umi_right, S.thresholds.gripperMs, qa?.gripRightEnabled], ['IMU', raw.imu, d.imu, S.thresholds.imuMs, qa?.imuEnabled]].map(([nm, src, tr, lim, en]) => {
-      const title = nm === 'umi_left' ? t('qaLeftGripName') : nm === 'umi_right' ? t('qaRightGripName') : nm, dl = el('dl');
-      if (en === false) { dl.append(el('dt', { text: t('qaStatus') }), el('dd', { text: t('qaUnconfigured') })); return el('div', { class: 'inspect-sensor' }, el('strong', { text: title }), dl); }
-      const bad = !src || src.gap_exceeded || src.encoder_valid === false || src.valid === false;
-      const stTxt = !src ? t('qaNoFrame') : src.gap_exceeded ? t('qaSensorGap') : src.encoder_valid === false ? t('qaSensorEnc') : src.valid === false ? t('qaSensorBad') : src.interpolated ? t('qaSensorInterp') : t('qaSensorOk');
-      const flds = nm === 'IMU' ? [['‖a‖(g)', number(tr.accelNorm[i], 3)], [t('qaAcceleration'), src?.accel_g], [t('qaAngularVelocity'), src?.gyro_dps]] : [[t('qaAngle'), number(src?.angle_deg, 2)], [t('qaRawCode'), src?.raw], [t('qaButton'), src?.button_pressed ? (prefs.lang === 'zh' ? '按下' : 'Pressed') : (prefs.lang === 'zh' ? '松开' : 'Released')]];
-      if (src?.interpolated && Number.isFinite(src?.alpha)) flds.push([t('qaAlpha'), number(src.alpha, 3)]);
-      flds.push([t('qaSampleInterval'), number(tr.dtMs[i], 2) + (tr.dtMs[i] > lim ? ' > ' + lim : '')], [t('qaSensorState'), stTxt]);
-      for (const [k, v] of flds) {
-        const w = (k === t('qaSampleInterval') && tr.dtMs[i] > lim) || (k === t('qaButton') && src?.button_pressed) || (k === t('qaSensorState') && bad);
-        dl.append(el('dt', { text: k }), el('dd', { text: fmt(v), class: w ? 'warning' : k === t('qaSensorState') && !bad ? 'inspect-good' : '' }));
+    const sensMeta = [['umi_left', raw.grippers?.umi_left, d.grippers.umi_left, S.thresholds.gripperMs, qa?.gripLeftEnabled], ['umi_right', raw.grippers?.umi_right, d.grippers.umi_right, S.thresholds.gripperMs, qa?.gripRightEnabled], ['IMU', raw.imu, d.imu, S.thresholds.imuMs, qa?.imuEnabled]];
+    for (let si = 0; si < 3; si++) {
+      const [nm, src, tr, lim, en] = sensMeta[si], card = pool.sensCards[si];
+      const flds = [];
+      if (en === false) {
+        flds.push([t('qaStatus'), t('qaUnconfigured'), '']);
+      } else {
+        const bad = !src || src.gap_exceeded || src.encoder_valid === false || src.valid === false;
+        const stTxt = !src ? t('qaNoFrame') : src.gap_exceeded ? t('qaSensorGap') : src.encoder_valid === false ? t('qaSensorEnc') : src.valid === false ? t('qaSensorBad') : src.interpolated ? t('qaSensorInterp') : t('qaSensorOk');
+        if (nm === 'IMU') {
+          flds.push(['‖a‖(g)', Number.isFinite(tr.accelNorm[i]) ? tr.accelNorm[i].toFixed(3) : '—', ''], [t('qaAcceleration'), fmt(src?.accel_g), ''], [t('qaAngularVelocity'), fmt(src?.gyro_dps), '']);
+        } else {
+          flds.push([t('qaAngle'), Number.isFinite(src?.angle_deg) ? src.angle_deg.toFixed(2) : '—', ''], [t('qaRawCode'), fmt(src?.raw), ''], [t('qaButton'), src?.button_pressed ? (prefs.lang === 'zh' ? '按下' : 'Pressed') : (prefs.lang === 'zh' ? '松开' : 'Released'), src?.button_pressed ? 'warning' : '']);
+        }
+        if (src?.interpolated && Number.isFinite(src?.alpha)) flds.push([t('qaAlpha'), src.alpha.toFixed(3), '']);
+        flds.push([t('qaSampleInterval'), (Number.isFinite(tr.dtMs[i]) ? tr.dtMs[i].toFixed(2) : '—') + (tr.dtMs[i] > lim ? ' > ' + lim : ''), tr.dtMs[i] > lim ? 'warning' : ''], [t('qaSensorState'), stTxt, bad ? 'warning' : 'inspect-good']);
       }
-      return el('div', { class: 'inspect-sensor' }, el('strong', { text: title }), dl);
-    }));
-    fillDl('inspectPoses', qa?.poseEnabled === false ? [[t('qaPose'), t('qaPoseDisabled')]] : ['left', 'right'].flatMap(sd => {
+      while (card.rows.length < flds.length) { const dt = el('dt'), dd = el('dd'); card.dl.append(dt, dd); card.rows.push({ dt, dd }); }
+      for (let j = 0; j < card.rows.length; j++) {
+        const on = j < flds.length, row = card.rows[j];
+        row.dt.hidden = row.dd.hidden = !on;
+        if (on) { setText(row.dt, flds[j][0]); setText(row.dd, flds[j][1]); setClass(row.dd, flds[j][2]); }
+      }
+    }
+    const posePairs = qa?.poseEnabled === false ? [[t('qaPose'), t('qaPoseDisabled')]] : ['left', 'right'].flatMap(sd => {
       const rp = raw.poses?.['tracker_' + sd], en = sd === 'left' ? qa?.poseLeftEnabled : qa?.poseRightEnabled, armN = t(sd === 'left' ? 'qaLeftArm' : 'qaRightArm');
       if (!en) return [[armN, t('qaUnconfigured')]];
       if (!d.poseValidMask[sd][i]) return [[armN, t('qaMissingPose')]];
-      const rd = d.pose[sd], fv = (a, n) => Array.from(a.subarray(i * n, (i + 1) * n), v => number(v, 3)).join(', ');
+      const rd = d.pose[sd], fv = (a, n) => Array.from(a.subarray(i * n, (i + 1) * n), v => Number.isFinite(v) ? v.toFixed(3) : '—').join(', ');
       const dr = rp?.dead_reckoning || rp?.tracking_mode === 'imu_dr' ? ' [' + t('qaPoseDr') + ']' : '';
       return [[armN + ' ' + t('qaPosePos') + dr, fv(rd.position, 3)], [armN + ' ' + t('qaPoseQuat'), fv(rd.quaternion, 4)]];
-    }));
-    $('inspectRaw').textContent = $('inspectRawDetails').open ? JSON.stringify(raw, null, 2) : '';
+    });
+    syncDlPool($('inspectPoses'), pool.poses, posePairs);
+    setText($('inspectRaw'), $('inspectRawDetails').open ? JSON.stringify(raw, null, 2) : '');
   }
 
   /* ── Analysis View & Channel Quality Table ─────────────────────────────── */
@@ -648,9 +1322,14 @@
     $('session').classList.toggle('session-linked', lk); $('mediaWorkspace').hidden = view === 'analysis'; $('mediaWorkspace').classList.toggle('is-linked', lk);
     $('linkedHandle').hidden = $('linkedPane').hidden = !lk; $('layoutSelect').value = curLayout(); $('analysisView').hidden = view !== 'analysis';
     $$('[data-view]').forEach(b => setPressed(b, b.dataset.view === view)); $('mainScroll').scrollTop = 0;
-    if (view === 'analysis' && S.session) { S.tiles.forEach(x => x.video.pause()); renderAnalysis(); }
+    if (view === 'analysis' && S.session) { S.tiles.forEach(x => { if (!x.isMirror) { stopRvfc(x.video); x.video.pause(); } }); renderAnalysis(); }
     $('app').classList.toggle('one-screen', view === 'cameras' && prefs.layout === 'single');
-    updateGrid(); updateSound(); syncMedia(true); emit('view', view);
+    updateGrid(); updateSound(); syncPrecisionTargets();
+    if (view !== 'analysis' && S.session) {
+      if (!S.playing && !S.scrubPlay && canUsePrecision()) snapPausedFrame(currentFrameIdx(), { syncVideosInBg: true });
+      else syncMedia(true);
+    }
+    emit('view', view);
   }
   const renderChecks = () => $('channelChecks').replaceChildren(...S.session.channels.map(c => el('label', {}, el('input', { type: 'checkbox', value: c.key, checked: S.session.custom.has(c.key) }), label(c))));
   const updateCustomPanel = o => { $('customPanel').hidden = !o; $('customChip').setAttribute('aria-expanded', String(o)); if (o && S.session) { $('columnSelect').value = S.session.columns; renderChecks(); } };
@@ -663,6 +1342,7 @@
     $$('[data-title]').forEach(n => describe(n, t(n.dataset.title)));
     $$('[data-placeholder]').forEach(n => { n.placeholder = t(n.dataset.placeholder); });
     $('langBtn').textContent = prefs.lang === 'zh' ? 'EN' : '中文';
+    S.tr.en = null; S.tr.act = S.tr.frame = S.tr.title = S.tr.cur = S.tr.focus = ''; S.inspPool = null;
     renderSidebar(); renderTransport();
     if (S.session) { renderChecks(); renderCards(); renderQa(); if (S.view === 'analysis') renderAnalysis(); updateInspector({ ...clock.current, exact: true }); }
     emit('locale');
@@ -743,11 +1423,19 @@
       try {
         tls.forEach((tl, idx) => {
           const x = (idx % cols) * cw, y = 62 + Math.floor(idx / cols) * ch, v = tl.video;
+          const usePrec = tl.wrap.classList.contains('precision-active') && tl.precisionCanvas && tl.precisionCanvas.width > 0;
           ctx.fillStyle = '#f1f4ee'; ctx.fillText(label(tl.channel) + (tl.eye ? ' · ' + tl.eye : ''), x + 10, y + 20);
-          if (v.readyState < 2 || !v.videoWidth || tl.wrap.classList.contains('unavailable')) { ctx.fillStyle = '#e1e6de'; ctx.fillText(t('qaNoImage'), x + 14, y + 48); return; }
-          const tr = tfOf(tl.channel.key), sw = v.videoWidth / (tl.eye ? 2 : 1), sh = v.videoHeight, r = tl.eye && (tl.eye === 'right') !== (!!tr.rotate !== !!tr.mirror), sc = Math.min((cw - 10) / sw, (ch - 30) / sh);
-          ctx.save(); ctx.translate(x + cw / 2, y + 25 + (ch - 30) / 2); ctx.scale(tr.mirror ? -1 : 1, 1); if (tr.rotate) ctx.rotate(Math.PI);
-          ctx.drawImage(v, r ? sw : 0, 0, sw, sh, -sw * sc / 2, -sh * sc / 2, sw * sc, sh * sc); ctx.restore();
+          if ((!usePrec && (v.readyState < 2 || !v.videoWidth)) || tl.wrap.classList.contains('unavailable')) { ctx.fillStyle = '#e1e6de'; ctx.fillText(t('qaNoImage'), x + 14, y + 48); return; }
+          const tr = tfOf(tl.channel.key);
+          if (usePrec) {
+            const pc = tl.precisionCanvas, sw = pc.width, sh = pc.height, sc = Math.min((cw - 10) / sw, (ch - 30) / sh);
+            ctx.save(); ctx.translate(x + cw / 2, y + 25 + (ch - 30) / 2); ctx.scale(tr.mirror ? -1 : 1, 1); if (tr.rotate) ctx.rotate(Math.PI);
+            ctx.drawImage(pc, 0, 0, sw, sh, -sw * sc / 2, -sh * sc / 2, sw * sc, sh * sc); ctx.restore();
+          } else {
+            const sw = v.videoWidth / (tl.eye ? 2 : 1), sh = v.videoHeight, r = tl.eye && (tl.eye === 'right') !== (!!tr.rotate !== !!tr.mirror), sc = Math.min((cw - 10) / sw, (ch - 30) / sh);
+            ctx.save(); ctx.translate(x + cw / 2, y + 25 + (ch - 30) / 2); ctx.scale(tr.mirror ? -1 : 1, 1); if (tr.rotate) ctx.rotate(Math.PI);
+            ctx.drawImage(v, r ? sw : 0, 0, sw, sh, -sw * sc / 2, -sh * sc / 2, sw * sc, sh * sc); ctx.restore();
+          }
         });
         img.toBlob(b => { img.width = img.height = 0; gen === S.mosaicGen && b ? download(b, C.safeFile(S.session.source) + '-frame-' + fNum + '.png') : !b && toast(t('qaScreenshotError'), true); }, 'image/png');
       } catch { img.width = img.height = 0; toast(t('qaScreenshotError'), true); }
@@ -786,15 +1474,29 @@
   });
 
   const tlCv = $('qaTimeline'), tlTip = $('qaTimelineTip');
-  const tlIdx = e => !S.dataset || !S.tlW ? -1 : M.nearest(S.dataset, clamp((e.clientX - tlCv.getBoundingClientRect().left) / tlCv.clientWidth, 0, 1) * S.tlDur + S.dataset.timeSec[0]);
+  const getTlRect = () => S.tlRect || (S.tlRect = tlCv.getBoundingClientRect());
+  const tlIdx = e => {
+    if (!S.dataset || !S.tlW) return -1;
+    const rc = getTlRect();
+    return rc.width > 0 ? M.nearest(S.dataset, clamp((e.clientX - rc.left) / rc.width, 0, 1) * S.tlDur + S.dataset.timeSec[0]) : -1;
+  };
+  let tlTipW = 180;
   const hoverTl = (e, i) => {
     if (i < 0 || !S.dataset) return;
-    if (i !== S.tlHover || tlTip.hidden) { S.tlHover = i; const sp = S.dataset.rawSpanMs[i], r = diagnoseTyped(S.dataset, i).join(' · '); tlTip.textContent = '#' + S.dataset.frameIndex[i] + ' · ' + timeText(M.mediaTime(S.dataset, i), 3) + (Number.isFinite(sp) ? ' · ' + number(sp, 2) + ' ms' : '') + (r ? ' · ' + r : ''); }
-    tlTip.hidden = false; tlTip.style.left = clamp(e.clientX - tlCv.getBoundingClientRect().left, 8, Math.max(8, S.tlW - tlTip.offsetWidth)) + 'px';
+    if (i !== S.tlHover || tlTip.hidden) {
+      S.tlHover = i;
+      const sp = S.dataset.rawSpanMs[i], r = diagnoseTyped(S.dataset, i).join(' · ');
+      tlTip.textContent = '#' + S.dataset.frameIndex[i] + ' · ' + timeText(M.mediaTime(S.dataset, i), 3) + (Number.isFinite(sp) ? ' · ' + sp.toFixed(2) + ' ms' : '') + (r ? ' · ' + r : '');
+      tlTip.hidden = false;
+      requestAnimationFrame(() => { if (!tlTip.hidden) tlTipW = tlTip.offsetWidth || tlTipW; });
+    }
+    const rc = getTlRect();
+    tlTip.style.left = clamp(e.clientX - rc.left, 8, Math.max(8, S.tlW - tlTipW)) + 'px';
   };
-  tlCv.addEventListener('pointerdown', e => { if (e.button === 0 && S.dataset) { S.tlScrub = e.pointerId; tlCv.setPointerCapture(e.pointerId); const i = tlIdx(e); seekFrame(i); hoverTl(e, i); } });
-  tlCv.addEventListener('pointermove', e => { const i = tlIdx(e); if (S.tlScrub === e.pointerId && i !== clock.current.index) seekFrame(i, { pause: false }); hoverTl(e, i); });
-  tlCv.addEventListener('lostpointercapture', () => { S.tlScrub = null; tlTip.hidden = true; });
+  tlCv.addEventListener('pointerenter', () => { S.tlRect = tlCv.getBoundingClientRect(); });
+  tlCv.addEventListener('pointerdown', e => { if (e.button === 0 && S.dataset) { S.tlRect = tlCv.getBoundingClientRect(); S.tlScrub = e.pointerId; tlCv.setPointerCapture(e.pointerId); const i = tlIdx(e); seekFrame(i); hoverTl(e, i); } });
+  tlCv.addEventListener('pointermove', e => { const i = tlIdx(e); if (S.tlScrub === e.pointerId && i !== clock.current.index) seekFrame(i, { pause: false, coalesced: true, noBgSync: true }); hoverTl(e, i); });
+  tlCv.addEventListener('lostpointercapture', () => { S.tlScrub = null; tlTip.hidden = true; if (S.session && !S.playing && clock.current.index >= 0) scheduleBgVideoSync(clock.current.index); });
   tlCv.addEventListener('pointerleave', () => { if (S.tlScrub === null) tlTip.hidden = true; });
 
   $('focusDialog').addEventListener('cancel', e => { e.preventDefault(); closeFocus(); });
@@ -819,12 +1521,18 @@
       if (k === 'g') { e.preventDefault(); promptJump(); return; }
       if (/^[1-3]$/.test(k) && S.session.qa) { e.preventDefault(); const m = MARKS[+k]; setMark(S.session, S.session.annotation?.mark === m ? '' : m); return; }
     }
-    if (e.key === ' ' && !tg?.closest?.('button,a,summary')) { e.preventDefault(); S.playing ? pause() : play(); }
-    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); stepFrame((e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 10 : 1)); }
-    else if (e.key === ',' || e.key === '.') stepFrame(e.key === ',' ? -1 : 1);
+    if (e.key === ' ' && !tg?.closest?.('button,a,summary')) { e.preventDefault(); if (!e.repeat) (S.playing ? pause() : play()); }
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); handleStepKey(e, e.key === 'ArrowLeft' ? -1 : 1, e.shiftKey ? 10 : 1); }
+    else if (e.key === ',' || e.key === '.') { e.preventDefault(); handleStepKey(e, e.key === ',' ? -1 : 1, 1); }
     else if (k === 'f') clicks.fullscreenBtn();
     else if (/^[1-7]$/.test(k)) openFocus(S.session.channels[+k - 1]);
   });
+  addEventListener('keyup', e => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === ',' || e.key === '.') {
+      if (S.hold.active || S.scrubPlay) stopHold(true);
+    }
+  });
+  addEventListener('blur', () => { if (S.hold.active || S.scrubPlay) stopHold(true); });
   const hasFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
   addEventListener('dragenter', e => { if (hasFiles(e)) { e.preventDefault(); if (!S.busy) { S.dragDepth++; $('dropOverlay').hidden = false; } } });
   addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
@@ -832,7 +1540,10 @@
   addEventListener('drop', e => { if (hasFiles(e)) { e.preventDefault(); S.dragDepth = 0; $('dropOverlay').hidden = true; if (!S.busy) importTar(e.dataTransfer.files); } });
 
   const narrow = matchMedia('(max-width:760px)'); narrow.addEventListener('change', e => setSidebar(!e.matches));
-  const ro = new ResizeObserver(() => { updateGrid(); updateFocusSize(); drawTimeline(); });
+  const ro = new ResizeObserver(() => {
+    if (S.roRaf) return;
+    S.roRaf = requestAnimationFrame(() => { S.roRaf = 0; S.tlRect = null; updateGrid(); updateFocusSize(); drawTimeline(); });
+  });
   ro.observe($('mainScroll')); ro.observe(stage); ro.observe(tlCv);
   addEventListener('pagehide', e => { if (!e.persisted) { S.rescanTask?.abort(); if (S.session) { closeFocus(); releaseSession(S.session); } } });
 

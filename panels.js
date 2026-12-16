@@ -117,23 +117,28 @@
     const hidden = { offsets: new Set(), sequence: new Set(), grippers: new Set(), imu: new Set() };
     let viewport = null, active = [], legacy = null, grip = 'angleDeg', imuMode = 'accel', gripFull = false, env = true, hover = false, zoomMode = false;
 
-    function layout() {
+    let lastLinkedH = -1, lastVideoH = -1, layoutRaf = 0;
+    function layout(force = false) {
       if (app.view() !== 'linked' || $('session').hidden) return;
       const sc = $('mainScroll'), h = Math.max(422, Math.floor(sc.getBoundingClientRect().bottom - shell.getBoundingClientRect().top + sc.scrollTop - 8));
+      const vh = Math.round(h * ratio / 100);
+      if (!force && h === lastLinkedH && vh === lastVideoH) return;
+      lastLinkedH = h; lastVideoH = vh;
       shell.style.setProperty('--linked-height', h + 'px');
-      videoPane.style.setProperty('--linked-video-height', Math.round(h * ratio / 100) + 'px');
+      videoPane.style.setProperty('--linked-video-height', vh + 'px');
       handle.setAttribute('aria-valuenow', Math.round(ratio));
       app.updateGrid();
     }
-    const lo = new ResizeObserver(layout); lo.observe($('mainScroll')); lo.observe(document.querySelector('.qa-strip'));
+    const scheduleLayout = () => { if (!layoutRaf) layoutRaf = requestAnimationFrame(() => { layoutRaf = 0; layout(); }); };
+    const lo = new ResizeObserver(scheduleLayout); lo.observe($('mainScroll')); lo.observe(document.querySelector('.qa-strip'));
     let dragId = -1;
     handle.addEventListener('pointerdown', e => { if (e.button === 0) { dragId = e.pointerId; handle.setPointerCapture(dragId); } });
-    handle.addEventListener('pointermove', e => { if (e.pointerId !== dragId) return; const b = shell.getBoundingClientRect(); if (b.height > 0) { ratio = clamp(100 * (e.clientY - b.top) / b.height, 25, 75); layout(); } });
+    handle.addEventListener('pointermove', e => { if (e.pointerId !== dragId) return; const b = shell.getBoundingClientRect(); if (b.height > 0) { ratio = clamp(100 * (e.clientY - b.top) / b.height, 25, 75); scheduleLayout(); } });
     handle.addEventListener('lostpointercapture', () => { dragId = -1; C.storeSet('rdv.linked.ratio', String(ratio)); });
     handle.addEventListener('keydown', e => { if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return; e.preventDefault(); ratio = clamp(ratio + (e.key === 'ArrowUp' ? -4 : 4), 25, 75); layout(); C.storeSet('rdv.linked.ratio', String(ratio)); });
 
-    const destroyManifest = () => { for (const v of active) { v.resize.disconnect(); v.plot.destroy(); if (v.tracks) v.tracks.canvas.width = v.tracks.canvas.height = 0; } active = []; root.replaceChildren(); };
-    const destroyLegacy = () => { if (legacy) { legacy.resize.disconnect(); legacy.plot.destroy(); legacy = null; } $('plot').replaceChildren(); };
+    const destroyManifest = () => { for (const v of active) { if (v.resizeRaf) cancelAnimationFrame(v.resizeRaf); if (v.tipRaf) cancelAnimationFrame(v.tipRaf); v.resize.disconnect(); v.plot.destroy(); if (v.tracks) v.tracks.canvas.width = v.tracks.canvas.height = 0; } active = []; root.replaceChildren(); };
+    const destroyLegacy = () => { if (legacy) { if (legacy.resizeRaf) cancelAnimationFrame(legacy.resizeRaf); if (legacy.tipRaf) cancelAnimationFrame(legacy.tipRaf); legacy.resize.disconnect(); legacy.plot.destroy(); legacy = null; } $('plot').replaceChildren(); };
     const curRange = () => viewport || { min: 0, max: Math.max(1e-3, app.session()?.qa?.duration || 1) };
 
     function models(kind, d) {
@@ -170,7 +175,7 @@
       viewport = b ? { min: clamp(b.min, 0, dur), max: clamp(b.max, 0, dur) } : null;
       if (viewport && viewport.max - viewport.min < 1e-5) { viewport = null; return; }
       const r = curRange();
-      for (const v of active) { v.plot.setData(packPlotData(v.data, v.lines, r), false); v.plot.setScale('x', r); }
+      for (const v of active) { v.plot.setData(packPlotData(v.data, v.lines, r), false); v.plot.setScale('x', r); v.resetCursor(); }
       moveCursors(app.clock.current);
     }
     function drawRefs(plot, refs) {
@@ -183,17 +188,34 @@
     }
     function wirePointer(view, onSeek, onZoom, tipFn) {
       const { plot, selection, tooltip } = view, surf = plot.over;
-      let drag = null, prev = null;
-      const xOf = e => { const b = surf.getBoundingClientRect(); return b.width > 0 ? clamp(e.clientX - b.left, 0, b.width) : 0; };
-      surf.addEventListener('pointerdown', e => { if (e.button !== 0) return; const x = xOf(e); drag = { id: e.pointerId, start: x, zoom: e.shiftKey || zoomMode }; surf.setPointerCapture(e.pointerId); if (!drag.zoom) onSeek(plot.posToVal(x, 'x'), true); });
+      let drag = null, prev = null, rect = null, tipW = 180, lastTipX = 0;
+      view.invalidateRect = () => { rect = null; };
+      const getRect = () => rect || (rect = surf.getBoundingClientRect());
+      const xOf = e => { const b = getRect(); return b.width > 0 ? clamp(e.clientX - b.left, 0, b.width) : 0; };
+      const placeTip = (x, w) => { tooltip.style.transform = 'translateX(' + Math.round(clamp(x, 0, Math.max(0, w - tipW))) + 'px)'; };
+      surf.addEventListener('pointerenter', () => { rect = surf.getBoundingClientRect(); });
+      surf.addEventListener('pointerdown', e => { if (e.button !== 0) return; rect = surf.getBoundingClientRect(); const x = xOf(e); drag = { id: e.pointerId, start: x, zoom: e.shiftKey || zoomMode }; surf.setPointerCapture(e.pointerId); if (!drag.zoom) onSeek(plot.posToVal(x, 'x'), true); });
       surf.addEventListener('pointermove', e => {
-        const x = xOf(e);
+        const b = getRect(), x = b.width > 0 ? clamp(e.clientX - b.left, 0, b.width) : 0;
         if (drag?.id === e.pointerId) {
           if (drag.zoom) { selection.hidden = false; selection.style.left = Math.min(drag.start, x) + 'px'; selection.style.width = Math.abs(drag.start - x) + 'px'; }
           else onSeek(plot.posToVal(x, 'x'), false);
         } else if (hover && !zoomMode && !e.buttons) onSeek(plot.posToVal(x, 'x'), true);
         const k = tipFn(plot.posToVal(x, 'x'), tooltip, prev);
-        if (k !== undefined) { prev = k; tooltip.hidden = false; tooltip.style.left = clamp(x, 0, Math.max(0, surf.clientWidth - tooltip.offsetWidth)) + 'px'; }
+        if (k !== undefined) {
+          const changed = k !== prev || tooltip.hidden;
+          prev = k; lastTipX = x;
+          if (tooltip.hidden) tooltip.hidden = false;
+          placeTip(x, b.width);
+          if (changed && !view.tipRaf) {
+            view.tipRaf = requestAnimationFrame(() => {
+              view.tipRaf = 0;
+              if (tooltip.hidden) return;
+              const w = tooltip.offsetWidth;
+              if (w > 0 && w !== tipW) { tipW = w; placeTip(lastTipX, (rect || surf.getBoundingClientRect()).width); }
+            });
+          }
+        }
       });
       surf.addEventListener('pointerup', e => {
         if (drag?.id !== e.pointerId) return;
@@ -202,9 +224,9 @@
         drag = null; selection.hidden = true;
       });
       surf.addEventListener('lostpointercapture', () => { drag = null; selection.hidden = true; });
-      surf.addEventListener('pointerleave', () => { tooltip.hidden = true; prev = null; });
+      surf.addEventListener('pointerleave', () => { tooltip.hidden = true; prev = null; rect = null; });
       surf.addEventListener('dblclick', () => onZoom(null));
-      view.tracks?.rails.addEventListener('click', e => onSeek(plot.posToVal(xOf(e), 'x'), true));
+      view.tracks?.rails.addEventListener('click', e => { rect = surf.getBoundingClientRect(); onSeek(plot.posToVal(xOf(e), 'x'), true); });
     }
     const axisStyle = () => { const st = getComputedStyle(document.documentElement); const g = st.getPropertyValue('--line').trim(); return { stroke: st.getPropertyValue('--muted').trim(), grid: { stroke: g }, ticks: { stroke: g } }; };
 
@@ -213,9 +235,19 @@
       const vertical = el('i', { class: 'qa-plot-cursor vertical' }), horizontal = el('i', { class: 'qa-plot-cursor horizontal', hidden: true });
       const selection = el('div', { class: 'qa-plot-selection', hidden: true }), tooltip = el('pre', { class: 'qa-plot-tip', hidden: true });
       plot.over.append(vertical, horizontal, selection, tooltip);
-      const resize = new ResizeObserver(() => { const w = Math.max(250, host.clientWidth); if (plot.width !== w) plot.setSize({ width: w, height: h }); moveCursors(app.clock.current); });
-      resize.observe(host);
-      const view = { plot, vertical, horizontal, resize, selection, tooltip, tracks };
+      const view = { plot, vertical, horizontal, resize: null, resizeRaf: 0, tipRaf: 0, selection, tooltip, tracks, lastX: NaN, lastY: NaN, lastVis: null, lastHVis: null, lastIdx: -2, invalidateRect: null, resetCursor() { this.lastX = this.lastY = NaN; this.lastVis = this.lastHVis = null; this.lastIdx = -2; } };
+      view.resize = new ResizeObserver(() => {
+        if (view.resizeRaf) return;
+        view.resizeRaf = requestAnimationFrame(() => {
+          view.resizeRaf = 0;
+          const w = Math.max(250, host.clientWidth);
+          if (plot.width !== w) plot.setSize({ width: w, height: h });
+          view.invalidateRect?.();
+          view.resetCursor();
+          moveCursors(app.clock.current);
+        });
+      });
+      view.resize.observe(host);
       wirePointer(view, onSeek, onZoom, tipFn);
       return view;
     }
@@ -258,13 +290,14 @@
       if (kind === 'imu' && imuMode !== 'dt') y.range = (_, lo, hi) => { const rf = imuMode === 'accel' ? 1 : 0, a = Math.min(rf, safe(lo, rf)), b = Math.max(rf, safe(hi, rf)), p = (b - a || 1) * 0.05; return [a - p, b + p]; };
       if (kind === 'imu' && imuMode === 'dt') y.range = (_, lo, hi) => [Math.min(0, safe(lo, 0)), Math.max(thr.gripperMs, thr.imuMs, safe(hi, 0)) * 1.1];
 
+      const trackBg = axis.grid.stroke;
       const drawBtns = pl => {
         const w = pl.over.clientWidth; if (w <= 0) return;
         tracks.group.style.setProperty('--track-left', pl.over.offsetLeft + 'px'); tracks.rails.style.width = w + 'px';
         const dpr = global.devicePixelRatio || 1; tracks.canvas.width = Math.round(w * dpr); tracks.canvas.height = Math.round(28 * dpr);
         const ctx = tracks.canvas.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         const first = M.lowerBound(data.timeSec, pl.scales.x.min + data.timeSec[0]), last = M.lowerBound(data.timeSec, pl.scales.x.max + data.timeSec[0]);
-        const bg = getComputedStyle(tracks.group).getPropertyValue('--line').trim(), durT = app.session().qa.duration;
+        const bg = trackBg, durT = app.session().qa.duration;
         for (const [s, r] of [['left', 0], ['right', 1]]) {
           const y0 = r * 14 + 2; ctx.fillStyle = bg; ctx.fillRect(0, y0, w, 10); ctx.fillStyle = GCOL[s];
           const sp = data.buttonRanges[s];
@@ -305,7 +338,7 @@
         it.style.setProperty('--series-color', l.color || COLORS[i % COLORS.length]);
         if (l.dash) it.dataset.stroke = 'dashed';
         setPressed(it, !hidden[kind].has(l.key));
-        it.addEventListener('click', () => { const sh = hidden[kind].has(l.key); sh ? hidden[kind].delete(l.key) : hidden[kind].add(l.key); setPressed(it, sh); view.plot.setSeries(i + 1, { show: sh }); moveCursors(app.clock.current); });
+        it.addEventListener('click', () => { const sh = hidden[kind].has(l.key); sh ? hidden[kind].delete(l.key) : hidden[kind].add(l.key); setPressed(it, sh); view.plot.setSeries(i + 1, { show: sh }); view.resetCursor(); moveCursors(app.clock.current); });
         leg.append(it);
       });
       if (refs.length) {
@@ -318,22 +351,52 @@
 
     function moveCursors(f) {
       const sec = f.time;
-      if (legacy) { const x = legacy.plot.scales.x, vis = sec >= x.min && sec <= x.max; legacy.vertical.hidden = !vis; if (vis) legacy.vertical.style.transform = 'translateX(' + legacy.plot.valToPos(sec, 'x') + 'px)'; }
+      if (legacy) {
+        const x = legacy.plot.scales.x, vis = sec >= x.min && sec <= x.max;
+        if (vis !== legacy.lastVis) { legacy.lastVis = vis; legacy.vertical.hidden = !vis; }
+        if (vis) {
+          const qx = Math.round(legacy.plot.valToPos(sec, 'x') * 2) * 0.5;
+          if (qx !== legacy.lastX) { legacy.lastX = qx; legacy.vertical.style.transform = 'translateX(' + qx + 'px)'; }
+        }
+      }
       if (f.index < 0) return;
-      for (const { plot, lines, vertical, horizontal, tracks } of active) {
-        const x = plot.scales.x, vis = sec >= x.min && sec <= x.max;
-        vertical.hidden = !vis; if (vis) vertical.style.transform = 'translateX(' + plot.valToPos(sec, 'x') + 'px)';
-        if (tracks) { tracks.cursor.hidden = !vis; if (vis) tracks.cursor.style.transform = vertical.style.transform; }
-        let idx = -1; for (let i = 0; i < lines.length; i++) if (plot.series[i + 1].show && Number.isFinite(lines[i].values(f.index))) { idx = i; break; }
-        horizontal.hidden = !vis || idx < 0;
-        if (!horizontal.hidden) horizontal.style.transform = 'translateY(' + plot.valToPos(lines[idx].values(f.index), 'y') + 'px)';
+      for (let k = 0; k < active.length; k++) {
+        const v = active[k], { plot, lines, vertical, horizontal, tracks } = v;
+        const x = plot.scales.x, vis = sec >= x.min && sec <= x.max, visCh = vis !== v.lastVis;
+        if (visCh) { v.lastVis = vis; vertical.hidden = !vis; if (tracks) tracks.cursor.hidden = !vis; }
+        if (vis) {
+          const qx = Math.round(plot.valToPos(sec, 'x') * 2) * 0.5;
+          if (qx !== v.lastX) {
+            v.lastX = qx;
+            const tf = 'translateX(' + qx + 'px)';
+            vertical.style.transform = tf;
+            if (tracks) tracks.cursor.style.transform = tf;
+          }
+        }
+        if (visCh || f.index !== v.lastIdx) {
+          v.lastIdx = f.index;
+          let yVal = NaN;
+          if (vis) {
+            for (let i = 0; i < lines.length; i++) {
+              if (!plot.series[i + 1].show) continue;
+              const val = lines[i].arr ? lines[i].arr[f.index] : lines[i].values(f.index);
+              if (Number.isFinite(val)) { yVal = val; break; }
+            }
+          }
+          const hVis = vis && Number.isFinite(yVal);
+          if (hVis !== v.lastHVis) { v.lastHVis = hVis; horizontal.hidden = !hVis; }
+          if (hVis) {
+            const qy = Math.round(plot.valToPos(yVal, 'y') * 2) * 0.5;
+            if (qy !== v.lastY) { v.lastY = qy; horizontal.style.transform = 'translateY(' + qy + 'px)'; }
+          }
+        }
       }
     }
 
     function render() {
       destroyManifest();
       const view = app.view(); if ((view !== 'linked' && view !== 'analysis') || !app.session()) { root.remove(); return; }
-      $(view === 'linked' ? 'linkedPlotMount' : 'analysisPlotMount').append(root); layout();
+      $(view === 'linked' ? 'linkedPlotMount' : 'analysisPlotMount').append(root); layout(true);
       const d = app.dataset();
       if (!d || !global.uPlot) { if (view === 'analysis' && !app.session()?.manifest) { root.remove(); return; } root.append(el('p', { class: 'panel qa-plot-empty', text: t(!global.uPlot ? 'qaPlotUnavailable' : app.session()?.qa ? 'qaIndexing' : 'qaPlotNoData') })); return; }
       const bar = el('div', { class: 'qa-plot-controls' }), set = selections[view];
@@ -356,7 +419,7 @@
         axes: [{ ...axis, size: 34, values: (_, ts) => ts.map(v => number(v, 2) + ' s') }, { ...axis, size: 54 }],
         series: [{}, { stroke: getComputedStyle(document.documentElement).getPropertyValue('--trace').trim() || '#327560', width: 1.5, points: { show: model.x.length === 1, size: 6 } }],
         hooks: { drawAxes: [inst => drawRefs(inst, refs)] }
-      }, [model.x, model.y], host, 220, (sec, p) => { if (p) app.pause(); app.seek(sec); }, b => legacy.plot.setScale('x', b || { min: xMin, max: xMax }),
+      }, [model.x, model.y], host, 220, (sec, p) => { if (p) app.pause(); app.seek(sec); }, b => { legacy.plot.setScale('x', b || { min: xMin, max: xMax }); legacy.resetCursor(); moveCursors(app.clock.current); },
         (sec, tip, prev) => {
           const i = clamp(M.lowerBound(model.x, sec), 0, model.x.length - 1), idx = i > 0 && Math.abs(model.x[i - 1] - sec) < Math.abs(model.x[i] - sec) ? i - 1 : i;
           if (idx === prev && !tip.hidden) return idx;
@@ -367,16 +430,80 @@
     }
 
     app.on('view', render); app.on('data', () => { imuMode = app.session()?.qa?.imuEnabled === false ? 'dt' : 'accel'; render(); }); app.on('locale', render); app.on('theme', render);
-    app.on('release', () => { viewport = null; Object.values(hidden).forEach(s => s.clear()); destroyManifest(); destroyLegacy(); root.remove(); });
+    app.on('release', () => { if (layoutRaf) { cancelAnimationFrame(layoutRaf); layoutRaf = 0; } lastLinkedH = lastVideoH = -1; viewport = null; Object.values(hidden).forEach(s => s.clear()); destroyManifest(); destroyLegacy(); root.remove(); });
     app.clock.subscribe(moveCursors);
     return { renderLegacy, destroyLegacy, layout };
   }
 
+  let turboRgba = null;
+  function getTurboRgba() {
+    if (turboRgba) return turboRgba;
+    const rgb = getTurbo();
+    turboRgba = new Uint8Array(1024);
+    for (let i = 0; i < 256; i++) {
+      turboRgba[i * 4] = rgb[i * 3]; turboRgba[i * 4 + 1] = rgb[i * 3 + 1]; turboRgba[i * 4 + 2] = rgb[i * 3 + 2]; turboRgba[i * 4 + 3] = 255;
+    }
+    return turboRgba;
+  }
+  function createTactileGl(canvas) {
+    let gl;
+    try { gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false, powerPreference: 'low-power' }); } catch { return null; }
+    if (!gl) return null;
+    const vsSrc = '#version 300 es\nout vec2 vUv;\nvoid main(){vec2 p=vec2((gl_VertexID&1)*4-1,(gl_VertexID&2)*2-1);vUv=vec2(p.x*0.5+0.5,0.5-p.y*0.5);gl_Position=vec4(p,0.0,1.0);}';
+    const fsSrc = '#version 300 es\nprecision mediump float;\nin vec2 vUv;\nuniform sampler2D uCur;\nuniform sampler2D uBase;\nuniform sampler2D uLut;\nuniform float uScale;\nuniform int uHeat;\nout vec4 fragColor;\nvoid main(){vec3 d=abs(texture(uCur,vUv).rgb-texture(uBase,vUv).rgb);float v=clamp((d.r+d.g+d.b)*uScale,0.0,1.0);vec3 rgb=uHeat==1?texture(uLut,vec2((v*255.0+0.5)/256.0,0.5)).rgb:vec3(v);fragColor=vec4(rgb,1.0);}';
+    const compile = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : (gl.deleteShader(s), null); };
+    const vs = compile(gl.VERTEX_SHADER, vsSrc), fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) { if (vs) gl.deleteShader(vs); if (fs) gl.deleteShader(fs); return null; }
+    const prog = gl.createProgram(); gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+    gl.deleteShader(vs); gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { gl.deleteProgram(prog); return null; }
+    const mkTex = unit => {
+      const tx = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tx);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return tx;
+    };
+    const tCur = mkTex(0), tBase = mkTex(1), tLut = mkTex(2);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, getTurboRgba());
+    gl.useProgram(prog);
+    gl.uniform1i(gl.getUniformLocation(prog, 'uCur'), 0);
+    gl.uniform1i(gl.getUniformLocation(prog, 'uBase'), 1);
+    gl.uniform1i(gl.getUniformLocation(prog, 'uLut'), 2);
+    const uScale = gl.getUniformLocation(prog, 'uScale'), uHeat = gl.getUniformLocation(prog, 'uHeat');
+    let baseRef = null, disposed = false;
+    return {
+      setBase(base) {
+        if (disposed || baseRef === base) return;
+        baseRef = base;
+        if (canvas.width !== base.w || canvas.height !== base.h) { canvas.width = base.w; canvas.height = base.h; }
+        gl.viewport(0, 0, base.w, base.h);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, tBase);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, base.w, base.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, base.px);
+      },
+      render(src, gain, isHeat) {
+        if (disposed || gl.isContextLost()) return false;
+        gl.useProgram(prog);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tCur);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+        gl.uniform1f(uScale, gain / 3); gl.uniform1i(uHeat, isHeat ? 1 : 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        return true;
+      },
+      dispose() {
+        if (disposed) return; disposed = true; baseRef = null;
+        try { gl.deleteTexture(tCur); gl.deleteTexture(tBase); gl.deleteTexture(tLut); gl.deleteProgram(prog); gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch {}
+      }
+    };
+  }
+
   /* ── 2. Tactile Diff / Turbo Heatmap Engine ────────────────────────────── */
   function installTactile(app) {
-    const LIMIT = 320, saved = C.storeJson('rdv.tactile', {}), tools = $('tactileTools');
+    const LIMIT = 320, CW = 32, CH = 18, saved = C.storeJson('rdv.tactile', {}), tools = $('tactileTools');
     let mode = ['raw', 'diff', 'heat'].includes(saved.mode) ? saved.mode : 'raw', gain = Number.isFinite(saved.gain) ? clamp(saved.gain, 1, 8) : 3;
-    let lut = buildTactileLut(mode, gain), baseTime = 0, baseFrame = 0, views = [], gen = 0, queue = Promise.resolve();
+    let lut = buildTactileLut(mode, gain), baseTime = 0, baseFrame = 0, views = [], gen = 0, queue = Promise.resolve(), glDisabled = false;
+    let contactCv = null, contactCtx = null;
+    const getContactCtx = () => contactCtx || ((contactCv = el('canvas', { width: CW, height: CH })), (contactCtx = contactCv.getContext('2d', { willReadFrequently: true })));
     const bases = new Map(), jobs = new Map(), failed = new Set(), rFail = new Set(), covers = new Map();
     const save = () => { C.storeSaveJson('rdv.tactile', { mode, gain }); lut = buildTactileLut(mode, gain); };
     const mediaReady = (v, evName, check, sig) => sig.aborted ? Promise.reject(sig.reason) : check() ? Promise.resolve() : new Promise((res, rej) => {
@@ -392,21 +519,63 @@
       $('tactileBaseStatus').textContent = !on ? '' : jobs.size ? app.t('qaTactilePending') : failed.size ? app.t('qaTactileUnavailable') : rFail.size ? app.t('qaTactileReadError') : app.t('qaTactileBaseline', { time: app.timeText(baseTime, 3) });
     };
     const clearBases = () => { jobs.forEach(j => j.abort()); jobs.clear(); bases.clear(); failed.clear(); rFail.clear(); };
-    const removeViews = () => { for (const v of views) { v.video.removeEventListener('loadeddata', v.refresh); v.video.removeEventListener('seeked', v.refresh); v.overlay.remove(); v.overlay.width = v.overlay.height = v.scratch.width = v.scratch.height = 0; v.output = v.outU32 = null; } views = []; };
+    const removeViews = () => { for (const v of views) { v.video.removeEventListener('loadeddata', v.refresh); v.video.removeEventListener('seeked', v.refresh); v.gl?.dispose(); v.gl = null; v.overlay.remove(); v.overlay.width = v.overlay.height = 0; if (v.scratch) v.scratch.width = v.scratch.height = 0; v.output = v.outU32 = null; } views = []; };
 
-    function draw(v, exact) {
+    function updateContact(v, src, base, now, exact) {
+      if (!base.small || (!exact && app.playing() && now - v.lastContactAt < 200)) return;
+      v.lastContactAt = now;
+      const c = getContactCtx(); c.drawImage(src, 0, 0, CW, CH);
+      const cur = c.getImageData(0, 0, CW, CH).data, ref = base.small, inten = lut.inten, n = CW * CH;
+      let sum = 0;
+      for (let p = 0, i = 0; p < n; p++, i += 4) {
+        let dr = cur[i] - ref[i]; if (dr < 0) dr = -dr;
+        let dg = cur[i + 1] - ref[i + 1]; if (dg < 0) dg = -dg;
+        let db = cur[i + 2] - ref[i + 2]; if (db < 0) db = -db;
+        sum += inten[dr + dg + db];
+      }
+      const pct = Math.round(sum / n / 255 * 100);
+      if (v.lastPct !== pct) { v.lastPct = pct; v.card.dataset.contact = String(pct); app.updateTileContact(v.channel.key, pct); }
+    }
+    function ensure2d(v, base) {
+      if (!v.scratch) { v.scratch = el('canvas'); v.inCtx = v.scratch.getContext('2d', { willReadFrequently: true }); }
+      if (!v.ctx) {
+        const fresh = el('canvas', { class: 'tactile-overlay', hidden: v.overlay.hidden });
+        v.overlay.replaceWith(fresh); v.overlay = fresh; v.ctx = fresh.getContext('2d');
+      }
+      if (!v.output || v.overlay.width !== base.w || v.overlay.height !== base.h) {
+        v.overlay.width = v.scratch.width = base.w; v.overlay.height = v.scratch.height = base.h;
+        v.output = v.ctx.createImageData(base.w, base.h); v.outU32 = new Uint32Array(v.output.data.buffer);
+      }
+    }
+    function draw(v, exact, force) {
       const base = bases.get(v.channel.key), vid = v.video;
-      if (!base || vid.readyState < 2 || vid.seeking || v.wrap.classList.contains('unavailable')) { v.overlay.hidden = true; return; }
-      const dec = vid.getVideoPlaybackQuality?.().totalVideoFrames || vid.currentTime;
-      if (!exact && !v.overlay.hidden && v.lastFrame === dec) return;
-      v.lastFrame = dec;
-      if (!v.output) { v.overlay.width = v.scratch.width = base.w; v.overlay.height = v.scratch.height = base.h; v.output = v.ctx.createImageData(base.w, base.h); v.outU32 = new Uint32Array(v.output.data.buffer); }
+      const prec = v.prec || (v.prec = v.wrap.querySelector('.precision-canvas'));
+      const usePrec = !!(prec && v.wrap.classList.contains('precision-active') && prec.width > 0 && prec.height > 0);
+      if (!base || (!usePrec && (vid.readyState < 2 || vid.seeking)) || v.wrap.classList.contains('unavailable')) { v.overlay.hidden = true; return; }
+      const src = usePrec ? prec : vid, now = performance.now();
+      const tag = usePrec ? 'p:' + app.clock.current.index : (vid.getVideoPlaybackQuality?.().totalVideoFrames || vid.currentTime);
+      const drawKey = tag + ':' + mode + ':' + gain;
+      if (!force && !v.overlay.hidden && v.lastDrawKey === drawKey) return;
+      if (!v.gl && !exact && !force && app.playing() && now - v.last2dAt < 41) return;
+      v.lastDrawKey = drawKey;
       try {
-        v.inCtx.drawImage(vid, 0, 0, base.w, base.h);
+        if (v.gl) {
+          v.gl.setBase(base);
+          if (v.gl.render(src, gain, mode === 'heat')) {
+            updateContact(v, src, base, now, exact || force);
+            if (v.overlay.hidden) v.overlay.hidden = false;
+            if (rFail.delete(v.channel.key)) updateStatus();
+            return;
+          }
+          v.gl.dispose(); v.gl = null;
+        }
+        v.last2dAt = now;
+        ensure2d(v, base);
+        v.inCtx.drawImage(src, 0, 0, base.w, base.h);
         const sum = tactileKernel(v.inCtx.getImageData(0, 0, base.w, base.h).data, base.px, v.outU32, lut);
         const pct = Math.round(sum / v.outU32.length / 255 * 100);
         if (v.lastPct !== pct) { v.lastPct = pct; v.card.dataset.contact = String(pct); app.updateTileContact(v.channel.key, pct); }
-        v.ctx.putImageData(v.output, 0, 0); v.overlay.hidden = false;
+        v.ctx.putImageData(v.output, 0, 0); if (v.overlay.hidden) v.overlay.hidden = false;
         if (rFail.delete(v.channel.key)) updateStatus();
       } catch { v.overlay.hidden = true; rFail.add(v.channel.key); updateStatus(); }
     }
@@ -429,8 +598,11 @@
           const k = Math.min(1, LIMIT / Math.max(m.videoWidth, m.videoHeight));
           sc.width = Math.max(1, Math.round(m.videoWidth * k)); sc.height = Math.max(1, Math.round(m.videoHeight * k));
           const ctx = sc.getContext('2d', { willReadFrequently: true }); ctx.drawImage(m, 0, 0, sc.width, sc.height);
-          bases.set(key, { w: sc.width, h: sc.height, px: ctx.getImageData(0, 0, sc.width, sc.height).data });
-          const vis = views.find(x => x.channel.key === key); if (vis) draw(vis, true);
+          const px = ctx.getImageData(0, 0, sc.width, sc.height).data;
+          const cc = getContactCtx(); cc.drawImage(sc, 0, 0, CW, CH);
+          const small = cc.getImageData(0, 0, CW, CH).data;
+          bases.set(key, { w: sc.width, h: sc.height, px, small });
+          const vis = views.find(x => x.channel.key === key); if (vis) draw(vis, true, true);
         } catch { if (!ac.signal.aborted) failed.add(key); }
         finally {
           delete m._tactileSampling;
@@ -452,12 +624,14 @@
       for (const [m, rec] of covers) { const tl = allVis.find(x => x.video === m); if (tl) tl.wrap.append(rec.cover); else { jobs.get(rec.key)?.abort(); jobs.delete(rec.key); rec.restore?.abort(); rec.cover.remove(); } }
       if (!tiles.length) { updateStatus(); return; }
       views = tiles.map(tl => {
-        const overlay = el('canvas', { class: 'tactile-overlay', hidden: true }), scratch = el('canvas');
-        const v = { ...tl, overlay, scratch, inCtx: scratch.getContext('2d', { willReadFrequently: true }), ctx: overlay.getContext('2d'), output: null, outU32: null, lastFrame: -1, lastPct: -1 };
-        v.refresh = () => draw(v, true); tl.video.addEventListener('loadeddata', v.refresh); tl.video.addEventListener('seeked', v.refresh); tl.wrap.append(overlay);
+        const overlay = el('canvas', { class: 'tactile-overlay', hidden: true });
+        const gl = glDisabled ? null : createTactileGl(overlay);
+        const v = { ...tl, overlay, gl, scratch: null, inCtx: null, ctx: gl ? null : overlay.getContext('2d'), output: null, outU32: null, prec: null, lastDrawKey: '', lastPct: -1, lastContactAt: 0, last2dAt: 0 };
+        if (gl) overlay.addEventListener('webglcontextlost', e => { e.preventDefault(); glDisabled = true; v.gl?.dispose(); v.gl = null; v.lastDrawKey = ''; draw(v, true, true); });
+        v.refresh = () => draw(v, true, v.wrap.classList.contains('precision-active')); tl.video.addEventListener('loadeddata', v.refresh); tl.video.addEventListener('seeked', v.refresh); tl.wrap.append(overlay);
         return v;
       });
-      for (const v of views) bases.has(v.channel.key) ? draw(v, true) : sample(v);
+      for (const v of views) bases.has(v.channel.key) ? draw(v, true, true) : sample(v);
       updateStatus();
     }
 
@@ -488,10 +662,10 @@
       clearBases(); resetViews(); app.toast(app.t('qaTactileBaseline', { time: app.timeText(baseTime, 3) }));
     });
     $('tactileGain').value = gain; $('tactileGainValue').textContent = gain + '×';
-    $('tactileGain').addEventListener('input', e => { gain = Number(e.target.value); save(); $('tactileGainValue').textContent = gain + '×'; views.forEach(v => draw(v, true)); });
+    $('tactileGain').addEventListener('input', e => { gain = Number(e.target.value); save(); $('tactileGainValue').textContent = gain + '×'; views.forEach(v => draw(v, true, true)); });
     app.on('tiles', resetViews); app.on('view', resetViews); app.on('locale', updateStatus);
     app.on('release', () => { gen++; removeViews(); clearBases(); covers.forEach(r => { r.restore?.abort(); r.cover.remove(); }); covers.clear(); baseTime = baseFrame = 0; updateStatus(); });
-    app.clock.subscribe(f => { if (mode !== 'raw') for (const v of views) draw(v, f.exact); });
+    app.clock.subscribe(f => { if (mode !== 'raw') for (const v of views) draw(v, f.exact, false); });
   }
 
   /* ── 3. Lazy Three.js 3D Spatial & IMU Panel ───────────────────────────── */
@@ -525,14 +699,14 @@
       const turn = new T.Quaternion().setFromAxisAngle(new T.Vector3(1, 0, 0), -Math.PI / 2);
       const setP = (a, o, v) => v.set(a[o], a[o + 2], -a[o + 1]);
       const eu = new T.Euler(), col = new T.Color(), vec = new T.Vector3(), orig = new T.Vector3(), rq = new T.Quaternion(), box = new T.Box3(), mk = {};
-      let ctrl = null, rsz = null, act = false, lastI = -1, W = 1, H = 1, body = null, acc = null;
+      let ctrl = null, rsz = null, rszRaf = 0, act = false, lastI = -1, lastDrawAt = 0, W = 1, H = 1, body = null, acc = null;
       const draw = () => {
         if (!act || !W || !H) return;
         rd.setViewport(0, 0, W, H); rd.setScissor(0, 0, W, H); rd.clear();
         if (hasP) rd.render(pSc, cam);
         if (hasI) { const sz = hasP ? Math.min(170, Math.floor(W * 0.38), H) : Math.min(W, H), x = hasP ? W - sz : Math.floor((W - sz) / 2); rd.setViewport(x, 0, sz, sz); rd.setScissor(x, 0, sz, sz); rd.render(iSc, iCam); }
       };
-      const dispose = () => { rsz?.disconnect(); ctrl?.dispose(); [pSc, iSc].forEach(s => { s.traverse(n => { n.geometry?.dispose(); (Array.isArray(n.material) ? n.material : [n.material]).forEach(m => m?.dispose()); }); s.clear(); }); rd.dispose(); rd.forceContextLoss(); cv.remove(); cv.width = cv.height = 0; };
+      const dispose = () => { if (rszRaf) { cancelAnimationFrame(rszRaf); rszRaf = 0; } rsz?.disconnect(); ctrl?.dispose(); [pSc, iSc].forEach(s => { s.traverse(n => { n.geometry?.dispose(); (Array.isArray(n.material) ? n.material : [n.material]).forEach(m => m?.dispose()); }); s.clear(); }); rd.dispose(); rd.forceContextLoss(); cv.remove(); cv.width = cv.height = 0; };
       try {
         if (hasP) {
           const pal = { left: ['#214787', '#6edcc8'], right: ['#a34822', '#efc455'] };
@@ -557,13 +731,23 @@
           iCam.position.set(2.45, 1.45, 2.9); iCam.lookAt(orig);
         }
         stage.prepend(cv);
-        rsz = new ResizeObserver(() => { W = stage.clientWidth; H = stage.clientHeight; if (W && H) { rd.setSize(W, H); cam.aspect = W / H; cam.updateProjectionMatrix(); draw(); } });
+        rsz = new ResizeObserver(() => {
+          if (rszRaf) return;
+          rszRaf = requestAnimationFrame(() => {
+            rszRaf = 0;
+            W = stage.clientWidth; H = stage.clientHeight;
+            if (W && H) { rd.setSize(W, H); cam.aspect = W / H; cam.updateProjectionMatrix(); draw(); }
+          });
+        });
         rsz.observe(stage);
       } catch (e) { dispose(); throw e; }
       return {
-        dispose, reset() { ctrl?.reset(); }, visible(v) { act = v; if (v) lastI = -1; },
+        dispose, reset() { ctrl?.reset(); }, visible(v) { act = v; if (v) { lastI = -1; lastDrawAt = 0; } },
         frame(ev) {
           if (!act || ev.data !== d || ev.index < 0 || ev.index === lastI) return;
+          const now = performance.now();
+          if (ev.playing && !ev.exact && now - lastDrawAt < 33) return;
+          lastDrawAt = now;
           const i = lastI = ev.index;
           for (const s of ['left', 'right']) {
             if (!mk[s]) continue; mk[s].visible = d.poseValidMask[s][i] === 1; if (!mk[s].visible) continue;
@@ -622,7 +806,8 @@
         pend = true;
         try {
           const three = await loadThree(); if (rid !== gen) return;
-          inst = createScene(three, stage, d, o => { st.textContent = 'IMU · ' + (o ? o.map(v => number(v * 180 / Math.PI, 1) + '°').join('/') : t('qaSpatialNoImu')); }, () => { ban.hidden = false; ban.textContent = t('qaSpatialUnsupported'); stage.classList.add('spatial-fallback'); });
+          const RAD = 180 / Math.PI;
+          inst = createScene(three, stage, d, o => { st.textContent = 'IMU · ' + (o ? (o[0] * RAD).toFixed(1) + '°/' + (o[1] * RAD).toFixed(1) + '°/' + (o[2] * RAD).toFixed(1) + '°' : t('qaSpatialNoImu')); }, () => { ban.hidden = false; ban.textContent = t('qaSpatialUnsupported'); stage.classList.add('spatial-fallback'); });
           rst.disabled = false; ban.hidden = true; stage.dataset.ready = 'true'; inst.visible(vis); if (vis) inst.frame(app.clock.current);
         } catch { if (rid === gen) { fail = true; ban.textContent = t('qaSpatialUnsupported'); stage.classList.add('spatial-fallback'); } }
         finally { pend = false; }

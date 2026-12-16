@@ -334,3 +334,136 @@ test('3588 optional-delivery (missing ego/IMU, null device_span_ns, within_10ms=
   assert.equal(sumOnly.count.sensorWarnings, 0);
   assert.ok(Math.abs(sumOnly.maxSpanMs - 2.65) < 1e-4);
 });
+
+function mp4Box(type, ...parts) {
+  const bodyLen = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(8 + bodyLen);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, out.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let off = 8;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+function mp4FullBox(type, ver, flags, ...parts) {
+  const hdr = new Uint8Array([ver & 255, (flags >>> 16) & 255, (flags >>> 8) & 255, flags & 255]);
+  return mp4Box(type, hdr, ...parts);
+}
+function u32Bytes(...vals) {
+  const b = new Uint8Array(vals.length * 4), dv = new DataView(b.buffer);
+  vals.forEach((v, i) => dv.setUint32(i * 4, v >>> 0));
+  return b;
+}
+
+test('ViewerFrameEngine parses fMP4 mid-moof IDR keyframes and HEVC hvcC codec string', () => {
+  const VFE = globalThis.ViewerFrameEngine;
+  assert.ok(VFE && typeof VFE.parseMp4IndexFromBytes === 'function');
+
+  // Minimal 23-byte hvcC: Main profile (idc=1), compat=0x60000000 (bit-rev -> 6), tier=0 (L), level=120, constraint[0]=0x80
+  const hvcc = new Uint8Array(23);
+  hvcc[0] = 1; hvcc[1] = 1; hvcc[2] = 0x60; hvcc[12] = 120; hvcc[6] = 0x80;
+  const hev1Body = new Uint8Array(78);
+  const dvE = new DataView(hev1Body.buffer);
+  dvE.setUint16(24, 1920); dvE.setUint16(26, 1080);
+  const stsd = mp4FullBox('stsd', 0, 0, u32Bytes(1), mp4Box('hev1', hev1Body, mp4Box('hvcC', hvcc)));
+  const stbl = mp4Box('stbl', stsd, mp4FullBox('stts', 0, 0, u32Bytes(0)), mp4FullBox('stsc', 0, 0, u32Bytes(0)), mp4FullBox('stsz', 0, 0, u32Bytes(0, 0)), mp4FullBox('stco', 0, 0, u32Bytes(0)));
+  const mdhd = new Uint8Array(20);
+  new DataView(mdhd.buffer).setUint32(8, 15360); // timescale=15360
+  const hdlr = new Uint8Array(20);
+  hdlr.set(new TextEncoder().encode('vide'), 4);
+  const tkhd = new Uint8Array(80);
+  new DataView(tkhd.buffer).setUint32(8, 1); // trackId=1
+  const trex = mp4FullBox('trex', 0, 0, u32Bytes(1, 1, 256, 0, 0x01010000));
+  const moov = mp4Box('moov',
+    mp4FullBox('mvhd', 0, 0, u32Bytes(0, 0, 1000, 0)),
+    mp4Box('trak', mp4FullBox('tkhd', 0, 3, tkhd), mp4Box('mdia', mp4FullBox('mdhd', 0, 0, mdhd), mp4FullBox('hdlr', 0, 0, hdlr), mp4Box('minf', stbl))),
+    mp4Box('mvex', trex)
+  );
+
+  // Two fragments: moof1 has 5 samples (IDR at sample 0 and mid-moof sample 3); moof2 has 3 samples (IDR at mid-moof sample 1 -> global idx 6)
+  const mkFrag = (baseDts, sizes, flags) => {
+    const mdatPayload = new Uint8Array(sizes.reduce((a, b) => a + b, 0));
+    const tfdt = mp4FullBox('tfdt', 1, 0, u32Bytes(0, baseDts));
+    const tfhd = mp4FullBox('tfhd', 0, 0x020008, u32Bytes(1, 256)); // default-base-is-moof + default-sample-duration=256
+    const trunEntries = new Uint8Array(sizes.length * 8), dv = new DataView(trunEntries.buffer);
+    for (let i = 0; i < sizes.length; i++) { dv.setUint32(i * 8, sizes[i]); dv.setUint32(i * 8 + 4, flags[i]); }
+    // Calculate moof size so data_offset points right past mdat 8-byte header
+    const trunPlaceholder = mp4FullBox('trun', 0, 0x000601, u32Bytes(sizes.length, 0), trunEntries);
+    const moofSize = mp4Box('moof', mp4Box('traf', tfhd, tfdt, trunPlaceholder)).length;
+    const trun = mp4FullBox('trun', 0, 0x000601, u32Bytes(sizes.length, moofSize + 8), trunEntries);
+    const moof = mp4Box('moof', mp4Box('traf', tfhd, tfdt, trun));
+    const mdat = mp4Box('mdat', mdatPayload);
+    return { moof, mdat, moofSize };
+  };
+  const IDR = 0x02000000, DELTA = 0x01010000;
+  const f1 = mkFrag(0, [100, 40, 40, 120, 40], [IDR, DELTA, DELTA, IDR, DELTA]);
+  const f2 = mkFrag(5 * 256, [40, 110, 40], [DELTA, IDR, DELTA]);
+  const file = new Uint8Array(moov.length + f1.moof.length + f1.mdat.length + f2.moof.length + f2.mdat.length);
+  let p = 0;
+  for (const part of [moov, f1.moof, f1.mdat, f2.moof, f2.mdat]) { file.set(part, p); p += part.length; }
+
+  const idx = VFE.parseMp4IndexFromBytes(file);
+  assert.ok(idx);
+  assert.equal(idx.count, 8);
+  assert.equal(idx.width, 1920);
+  assert.equal(idx.height, 1080);
+  assert.equal(idx.codec, 'hvc1.1.6.L120.80');
+  assert.equal(idx.codecTag, 'hev1');
+  assert.deepEqual([...idx.isKey], [1, 0, 0, 1, 0, 0, 1, 0]);
+  assert.deepEqual([...idx.gopStarts], [0, 0, 0, 3, 3, 3, 6, 6]);
+  assert.equal(idx.offsets[0], moov.length + f1.moofSize + 8);
+  assert.equal(idx.offsets[3], moov.length + f1.moofSize + 8 + 180);
+  assert.equal(idx.ptsUs[6], Math.round((6 * 256 * 1e6) / 15360));
+});
+
+test('ViewerFrameEngine parses non-fragmented AVC MP4 with stbl, ctts, and elst', () => {
+  const VFE = globalThis.ViewerFrameEngine;
+  const avcc = new Uint8Array([1, 0x64, 0x00, 0x28, 0xff, 0xe1, 0, 0]); // avc1.640028
+  const avc1Body = new Uint8Array(78);
+  const dvE = new DataView(avc1Body.buffer);
+  dvE.setUint16(24, 1280); dvE.setUint16(26, 720);
+  const stsd = mp4FullBox('stsd', 0, 0, u32Bytes(1), mp4Box('avc1', avc1Body, mp4Box('avcC', avcc)));
+  const stts = mp4FullBox('stts', 0, 0, u32Bytes(1, 4, 1000)); // 4 samples, dur=1000 @ timescale=60000
+  const ctts = mp4FullBox('ctts', 0, 0, u32Bytes(4, 1, 500, 1, 0, 1, 0, 1, 0));
+  const stsc = mp4FullBox('stsc', 0, 0, u32Bytes(1, 1, 4, 1));
+  const stsz = mp4FullBox('stsz', 0, 0, u32Bytes(0, 4, 50, 20, 60, 25));
+  const stss = mp4FullBox('stss', 0, 0, u32Bytes(2, 1, 3)); // keyframes at 0 and 2 (1-based: 1, 3)
+  const stco = mp4FullBox('stco', 0, 0, u32Bytes(1, 1024));
+  const stbl = mp4Box('stbl', stsd, stts, ctts, stsc, stsz, stss, stco);
+  const mdhd = new Uint8Array(20);
+  new DataView(mdhd.buffer).setUint32(8, 60000);
+  const hdlr = new Uint8Array(20);
+  hdlr.set(new TextEncoder().encode('vide'), 4);
+  const tkhd = new Uint8Array(80);
+  new DataView(tkhd.buffer).setUint32(8, 1);
+  const elst = mp4FullBox('elst', 0, 0, u32Bytes(1, 4000, 500, 0x00010000)); // media_time shift=500
+  const moov = mp4Box('moov',
+    mp4FullBox('mvhd', 0, 0, u32Bytes(0, 0, 1000, 0)),
+    mp4Box('trak', mp4FullBox('tkhd', 0, 3, tkhd), mp4Box('edts', elst), mp4Box('mdia', mp4FullBox('mdhd', 0, 0, mdhd), mp4FullBox('hdlr', 0, 0, hdlr), mp4Box('minf', stbl)))
+  );
+
+  const idx = VFE.parseMp4IndexFromBytes(moov);
+  assert.ok(idx);
+  assert.equal(idx.count, 4);
+  assert.equal(idx.codec, 'avc1.640028');
+  assert.deepEqual([...idx.offsets], [1024, 1074, 1094, 1154]);
+  assert.deepEqual([...idx.sizes], [50, 20, 60, 25]);
+  assert.deepEqual([...idx.isKey], [1, 0, 1, 0]);
+  assert.deepEqual([...idx.gopStarts], [0, 0, 2, 2]);
+  // Sample 0: dts=0, cto=500, elst shift=500 => pts=0us
+  assert.equal(idx.ptsUs[0], 0);
+  assert.equal(idx.ptsUs[1], Math.round(((1000 - 500) * 1e6) / 60000));
+});
+
+test('manifest-worker transfers camVideoFrameIdx Int32Array including synthetic and missing cameras', async () => {
+  const rows = [frame(0, 10), frame(1, 11), frame(2, 12)];
+  rows[0].cameras.custom.video_frame_index = 0;
+  rows[1].cameras.custom.video_frame_index = 0; // held/duplicated frame
+  rows[1].cameras.custom.synthetic = true;
+  rows[2].cameras.custom = null; // missing camera sample
+  const { dataset } = await analyze(rows);
+  assert.ok(dataset.camVideoFrameIdx.custom instanceof Int32Array);
+  assert.equal(dataset.camVideoFrameIdx.custom[0], 0);
+  assert.equal(dataset.camVideoFrameIdx.custom[1], 0);
+  assert.ok(dataset.camVideoFrameIdx.custom[2] < 0);
+});
