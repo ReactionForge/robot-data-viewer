@@ -97,7 +97,10 @@
       else if (fb && /camera|view|wrist|tactile|fisheye|eye|ego|hand|image/i.test(fb[2]) && !videos.has(fb[2])) videos.set(fb[2], { entry: e, dir: e.name.slice(0, e.name.lastIndexOf('/')) });
     }
     for (const [k, l] of segs) if (!videos.has(k)) { l.sort((a, b) => a.idx - b.idx); videos.set(k, { entry: l[0].entry, dir: l[0].dir, segments: l.map(x => x.entry.blob) }); }
-    if (!videos.size) throw new Error(t('noVideo'));
+    const manifest = M.manifestEntry(paths), identity = manifest?.name.replace(/(?:^|\/)(?:meta\/)?global_frame_manifest\.jsonl$/i, '').split('/').at(-1);
+    const leftTrackerCsv = paths.find(e => /(?:^|\/)observation\.state\.left_tracker\/data\.csv$/i.test(e.name)) || paths.find(e => /(?:^|\/)(?:raw\/pico\/)?.*(?:left|tracker_left).*\.csv$/i.test(e.name));
+    const rightTrackerCsv = paths.find(e => /(?:^|\/)observation\.state\.right_tracker\/data\.csv$/i.test(e.name)) || paths.find(e => /(?:^|\/)(?:raw\/pico\/)?.*(?:right|tracker_right).*\.csv$/i.test(e.name));
+    if (!videos.size && !manifest && !leftTrackerCsv && !rightTrackerCsv) throw new Error(t('noVideo'));
 
     const channels = [...videos].sort(([a], [b]) => (C.resolveRole(a)?.order ?? 99) - (C.resolveRole(b)?.order ?? 99) || a.localeCompare(b)).map(([key, { entry, dir, segments }]) => {
       const sp = C.resolveRole(key), mc = m3.cameras[key] || (sp && (m3.cameras[sp.role] || m3.cameras[sp.channel])) || {};
@@ -110,11 +113,17 @@
       try { const { timing, table } = A.readTiming(await e.blob.text(), ch.hz, schema); ch.timing = timing; if (table.text) ch._ts = { table, name: e.name }; } catch { malformed++; }
     }));
 
-    const alignment = A.alignChannels(channels), reference = channels.filter(c => c.offset !== null).sort((a, b) => a.offset - b.offset)[0] || channels[0];
+    const alignment = A.alignChannels(channels), reference = channels.filter(c => c.offset !== null).sort((a, b) => a.offset - b.offset)[0] || channels[0] || { key: 'pose', hz: m3.outputFps || 30, offset: 0, frames: 0, timing: null };
     const refFps = reference.hz || reference.timing?.hz || m3.outputFps || 30;
     const title = [meta?.task_title, meta?.task, info?.session_id, meta?.episode_id].find(v => typeof v === 'string' && v.trim()) || source.replace(/\.tar$/i, '');
-    const manifest = M.manifestEntry(paths), identity = manifest?.name.replace(/(?:^|\/)(?:meta\/)?global_frame_manifest\.jsonl$/i, '').split('/').at(-1);
-    const session = { source, title, meta: meta || info, info, sealed, m3, schema, malformed, channels, alignment, reference, fps: refFps, signals: [], _paths: paths, _files: files, _tsNames: tsNames, _csvDone: false, manifest: manifest?.blob || null, identity, time: 0, loop: { a: null, b: null, enabled: false }, filter: 'all', custom: new Set(channels.map(c => c.key)), columns: 0, split: false, chartMode: 'timing', track: { timing: 0, signal: 0 } };
+    let csvPoseDataset = null;
+    if ((!manifest || m3?.trackerInfo || !videos.size) && (leftTrackerCsv || rightTrackerCsv)) {
+      try {
+        const [lt, rt] = await Promise.all([leftTrackerCsv ? leftTrackerCsv.blob.text() : null, rightTrackerCsv ? rightTrackerCsv.blob.text() : null]);
+        csvPoseDataset = C.parsePoseCsvDataset(lt, rt, refFps);
+      } catch {}
+    }
+    const session = { source, title, meta: meta || info, info, sealed, m3, schema, malformed, channels, alignment, reference, fps: refFps, signals: [], _paths: paths, _files: files, _tsNames: tsNames, _csvDone: false, manifest: manifest?.blob || null, csvPoseDataset, identity, time: 0, loop: { a: null, b: null, enabled: false }, filter: 'all', custom: new Set(channels.map(c => c.key)), columns: 0, split: false, chartMode: 'timing', track: { timing: 0, signal: 0 } };
     if (scan) await scanEpisode(session);
     return session;
   }
@@ -225,7 +234,7 @@
     for (const c of s.channels) { c.url = URL.createObjectURL(c.blob); c.video = createVideo(c, true); }
     if (window.ViewerFrameEngine?.createController) S.frameEngine = window.ViewerFrameEngine.createController();
     $('legacyCharts').open = !s.manifest; $('legacyCharts').querySelector('summary').hidden = !s.manifest;
-    updateDuration(); setView(initPlay ? (s.manifest ? 'linked' : 'cameras') : S.view);
+    updateDuration(); setView(!s.channels.length ? 'spatial' : initPlay ? (s.manifest ? 'linked' : 'cameras') : S.view);
     renderChecks(); renderCards(); seek(S.time); activateManifest(s); attachFrameEngine(s);
     if (initPlay && S.duration) { S.autoStart = false; play(); }
   }
@@ -430,7 +439,7 @@
     S.hudIdx = -2; updateCameraHuds({ ...clock.current, exact: true }); emit('tiles', tiles);
   }
   function updateGrid() {
-    if (!S.session || S.view === 'analysis') return;
+    if (!S.session || S.view === 'analysis' || S.view === 'spatial') return;
     const grid = $('cameraGrid'), w = grid.clientWidth, lay = curLayout(), rows = S.tiles.filter(x => !isOverview(x.channel)), ovN = S.tiles.length - rows.length;
     const wide = S.view === 'linked' ? 610 : 790, req = S.session.filter === 'custom' ? S.session.columns : 0;
     const cols = lay === 'single' ? Math.max(1, Math.min(rows.length, w >= wide ? 8 : w >= 500 ? 4 : 2)) : req && w >= 620 ? req : lay === 'compact' && w >= 900 ? 4 : (w >= 1160 ? 4 : w >= 620 ? 2 : 1);
@@ -451,7 +460,7 @@
   const estDur = c => c.duration || (c.frames && c.hz ? c.frames / c.hz : c.timing?.first != null && c.timing.expected ? (c.timing.end - c.timing.first + c.timing.expected) / 1000 : 0);
   function updateDuration() {
     const s = S.session; if (!s) return;
-    S.duration = Math.max(C.positive(s.meta?.duration_s ?? s.meta?.duration_seconds ?? s.meta?.duration) || 0, ...s.channels.map(c => { const d = estDur(c); return d ? offset(c) + d : 0; }), s.qa?.duration || 0);
+    S.duration = Math.max(C.positive(s.meta?.duration_s ?? s.meta?.duration_seconds ?? s.meta?.duration) || 0, ...s.channels.map(c => { const d = estDur(c); return d ? offset(c) + d : 0; }), s.qa?.duration || 0, s.csvPoseDataset?.summary?.duration || 0);
     if (s.loop.a !== null && s.loop.a > S.duration) s.loop.a = s.loop.b = null; else if (s.loop.b !== null && s.loop.b > S.duration) s.loop.b = null;
     if (S.time > S.duration) seek(S.duration);
     $('totTime').textContent = timeText(S.duration); $('seek').max = S.duration || 1;
@@ -459,7 +468,7 @@
     if (S.view === 'analysis') $('metricDuration').textContent = S.duration ? timeText(S.duration) : '—';
     emit('duration', S.duration);
   }
-  const activeMedia = () => S.focus ? [S.focus] : (S.view !== 'analysis' ? S.tiles.filter(t => !t.isMirror) : []);
+  const activeMedia = () => S.focus ? [S.focus] : (S.view !== 'analysis' && S.view !== 'spatial' ? S.tiles.filter(t => !t.isMirror) : []);
   const updateSound = () => { const act = activeMedia(), aud = S.audio ? S.focus || act.find(x => isOverview(x.channel)) || act[0] : null; S.tiles.forEach(x => { if (!x.isMirror) x.video.muted = aud?.video !== x.video; }); if (S.focus) S.focus.video.muted = aud?.video !== S.focus.video; setPressed($('primaryAudio'), S.audio); };
 
   const currentFrameIdx = () => {
@@ -1318,14 +1327,15 @@
 
   /* ── View, Localization, Panels & Wiring ───────────────────────────────── */
   function setView(view) {
-    S.view = view; const lk = view === 'linked';
-    $('session').classList.toggle('session-linked', lk); $('mediaWorkspace').hidden = view === 'analysis'; $('mediaWorkspace').classList.toggle('is-linked', lk);
-    $('linkedHandle').hidden = $('linkedPane').hidden = !lk; $('layoutSelect').value = curLayout(); $('analysisView').hidden = view !== 'analysis';
+    S.view = view; const lk = view === 'linked', noMedia = view === 'analysis' || view === 'spatial';
+    $('session').classList.toggle('session-linked', lk); $('mediaWorkspace').hidden = noMedia; $('mediaWorkspace').classList.toggle('is-linked', lk);
+    $('linkedHandle').hidden = $('linkedPane').hidden = !lk; $('layoutSelect').value = curLayout();
+    $('spatialView').hidden = view !== 'spatial'; $('analysisView').hidden = view !== 'analysis';
     $$('[data-view]').forEach(b => setPressed(b, b.dataset.view === view)); $('mainScroll').scrollTop = 0;
-    if (view === 'analysis' && S.session) { S.tiles.forEach(x => { if (!x.isMirror) { stopRvfc(x.video); x.video.pause(); } }); renderAnalysis(); }
+    if (noMedia && S.session) { S.tiles.forEach(x => { if (!x.isMirror) { stopRvfc(x.video); x.video.pause(); } }); if (view === 'analysis') renderAnalysis(); }
     $('app').classList.toggle('one-screen', view === 'cameras' && prefs.layout === 'single');
     updateGrid(); updateSound(); syncPrecisionTargets();
-    if (view !== 'analysis' && S.session) {
+    if (!noMedia && S.session) {
       if (!S.playing && !S.scrubPlay && canUsePrecision()) snapPausedFrame(currentFrameIdx(), { syncVideosInBg: true });
       else syncMedia(true);
     }
@@ -1412,7 +1422,7 @@
       try { await navigator.clipboard.writeText(rep); toast(t('qaCopied')); } catch { toast(t('qaCopyError'), true); }
     },
     qaMosaicBtn: async () => {
-      const tls = S.focus ? [S.focus] : (S.view === 'analysis' ? [] : S.tiles); if (!tls.length || !clock.current.data) return toast(t('qaScreenshotError'), true);
+      const tls = S.focus ? [S.focus] : (S.view === 'analysis' || S.view === 'spatial' ? [] : S.tiles); if (!tls.length || !clock.current.data) return toast(t('qaScreenshotError'), true);
       pause(); const gen = ++S.mosaicGen, f = clock.current, fNum = f.data.frameIndex[f.index];
       await Promise.all(tls.map(x => !x.video.seeking ? 0 : new Promise(r => { const tm = setTimeout(r, 450); x.video.addEventListener('seeked', () => { clearTimeout(tm); r(); }, { once: true }); })));
       if (gen !== S.mosaicGen) return;

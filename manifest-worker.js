@@ -192,11 +192,16 @@
       const poseValidMask = own(), pose = { left: own(), right: own() };
       for (const s of ['left', 'right']) {
         addCol(poseValidMask, s, Uint8Array); addCol(pose[s], 'position', Float32Array, NaN, 3);
-        if (!sumOnly) addCol(pose[s], 'quaternion', Float32Array, NaN, 4);
+        if (!sumOnly) {
+          addCol(pose[s], 'quaternion', Float32Array, NaN, 4);
+          addCol(pose[s], 'drMask', Uint8Array);
+          addCol(pose[s], 'interpMask', Uint8Array);
+        }
       }
 
       const count = { syncFail: 0, syncWarn: 0, valid10: 0, known10: 0, synthetic: 0, syntheticFrames: 0, jumps: 0, jumpFrames: 0, cameraInvalid: 0, sensorGaps: 0, sensorWarnings: 0, sensorLates: 0, poseLeft: 0, poseRight: 0, poseMissing: 0, poseDr: 0, hardwareFalse: 0, hardwareTrue: 0, buttonEdges: 0 };
-      let n = 0, invalidLines = 0, unsorted = false, prevTime = -Infinity, syncClock = null, syncLimitMs = 10, accSum = 0, accCnt = 0, imuPresent = 0;
+      const poseNames = { left: null, right: null };
+      let n = 0, invalidLines = 0, unsorted = false, prevTime = -Infinity, syncClock = null, syncLimitMs = 10, accSum = 0, accCnt = 0, imuPresent = 0, isPicoPose = false;
       const gripPresent = [0, 0];
 
       for (let cur = 0; cur < total;) {
@@ -292,12 +297,19 @@
         if (row.poses) for (let si = 0; si < 2; si++) {
           const side = si ? 'right' : 'left', pl = row.poses[si ? 'tracker_right' : 'tracker_left'];
           if (!pl) continue;
+          if (!poseNames[side] && typeof pl.name === 'string' && pl.name.trim()) poseNames[side] = pl.name.trim();
+          if (pl.tracking_mode === 'pico_pose' || (typeof pl.name === 'string' && /pico/i.test(pl.name))) isPicoPose = true;
           if (pl.gap_exceeded === true) { count.sensorGaps++; core.gapMask[i] = 1; }
-          if (pl.dead_reckoning === true || pl.tracking_mode === 'imu_dr') count.poseDr++;
+          const isDr = pl.dead_reckoning === true || pl.tracking_mode === 'imu_dr';
+          if (isDr) count.poseDr++;
           const rd = poseParts(pl); if (!rd) continue;
           poseValidMask[side][i] = 1;
           pose[side].position.set(rd.pos, i * 3);
-          if (rd.quat && pose[side].quaternion) pose[side].quaternion.set(rd.quat, i * 4);
+          if (!sumOnly) {
+            if (rd.quat && pose[side].quaternion) pose[side].quaternion.set(rd.quat, i * 4);
+            pose[side].drMask[i] = isDr ? 1 : 0;
+            pose[side].interpMask[i] = pl.interpolated === true ? 1 : 0;
+          }
           if (si) count.poseRight++; else count.poseLeft++;
         }
         core.mask[i] = m;
@@ -340,6 +352,37 @@
 
       let poseJumpCount = 0, maxPoseStepM = 0; const poseJumpFrames = [];
       const pL = pose.left.position, pR = pose.right.position, mL = poseValidMask.left, mR = poseValidMask.right;
+      const poseTotalDistM = { left: 0, right: 0 }, posePeakSpeedMps = { left: 0, right: 0 };
+      for (const s of ['left', 'right']) {
+        const pm = poseValidMask[s], pos = pose[s].position;
+        const cum = sumOnly ? null : new Float32Array(n);
+        const spd = sumOnly ? null : new Float32Array(n).fill(NaN);
+        const seg = sumOnly ? null : new Int32Array(n).fill(-1);
+        let dist = 0, peak = 0, segId = 0, prevI = -1;
+        for (let i = 0; i < n; i++) {
+          if (!pm[i]) {
+            if (prevI >= 0) { segId++; prevI = -1; }
+            if (cum) cum[i] = dist;
+            continue;
+          }
+          if (prevI >= 0) {
+            const o = i * 3, po = prevI * 3;
+            const st = Math.hypot(pos[o] - pos[po], pos[o + 1] - pos[po + 1], pos[o + 2] - pos[po + 2]);
+            const dt = timeSec[i] - timeSec[prevI];
+            dist += st;
+            if (dt > 0) {
+              const v = st / dt;
+              if (spd) spd[i] = v;
+              if (v > peak && st <= 0.5) peak = v;
+            }
+          } else if (spd) spd[i] = 0;
+          prevI = i;
+          if (cum) cum[i] = dist;
+          if (seg) seg[i] = segId;
+        }
+        poseTotalDistM[s] = dist; posePeakSpeedMps[s] = peak;
+        if (!sumOnly) { pose[s].cumulativeM = cum; pose[s].speedMps = spd; pose[s].segment = seg; }
+      }
       for (let i = 1; i < n; i++) {
         let jmp = false; const dt = timeSec[i] - timeSec[i - 1];
         for (const [pm, pos] of [[mL, pL], [mR, pR]]) if (pm[i] && pm[i - 1]) {
@@ -368,7 +411,7 @@
       const spans = sBuf.subarray(0, sLen).sort();
       const issues = [['syncFail', count.syncFail], ['cameraInvalid', count.cameraInvalid], ['sensorGaps', count.sensorGaps], ['synthetic', count.syntheticFrames], ['sequence', count.jumpFrames], ['pose', count.poseMissing], ['hardware', count.hardwareFalse], ['syncWarn', count.syncWarn], ['sensorWarnings', count.sensorWarnings], ['incomplete', invalidLines + n - count.known10 + (hardware === null ? 1 : 0)]].filter(([, v]) => v > 0);
       const grade = count.syncFail || count.cameraInvalid || count.sensorGaps || syntheticPct > thr.syntheticPct ? 'FAIL' : issues.length ? 'WARN' : 'PASS';
-      const summary = { frames: n, duration, fps, poseEnabled, poseLeftEnabled, poseRightEnabled, gripLeftEnabled, gripRightEnabled, imuEnabled, cameraCount: activeCameraKeys.length || cameraKeys.length, syncClock, syncLimitMs, effectiveWarnMs, maxSpanMs: sLen ? spans[sLen - 1] : null, maxSpanFrame, p95SpanMs: quantile(spans, 0.95), within10Rate: count.known10 ? count.valid10 / count.known10 : null, hardware, grade, syntheticPct, count, issues, poseJumpCount, maxPoseStepM, poseJumpFrames, meanAccelNorm: accCnt ? accSum / accCnt : null, invalidLines, key: fnvHash(buf, total) };
+      const summary = { frames: n, duration, fps, poseEnabled, poseLeftEnabled, poseRightEnabled, gripLeftEnabled, gripRightEnabled, imuEnabled, cameraCount: activeCameraKeys.length || cameraKeys.length, syncClock, syncLimitMs, effectiveWarnMs, maxSpanMs: sLen ? spans[sLen - 1] : null, maxSpanFrame, p95SpanMs: quantile(spans, 0.95), within10Rate: count.known10 ? count.valid10 / count.known10 : null, hardware, grade, syntheticPct, count, issues, poseJumpCount, maxPoseStepM, poseJumpFrames, poseNames, isPicoPose, poseTotalDistM, posePeakSpeedMps, meanAccelNorm: accCnt ? accSum / accCnt : null, invalidLines, key: fnvHash(buf, total) };
       if (sumOnly) return { summary };
 
       Object.assign(imu, imuAttitude(imu, timeSec));
@@ -390,7 +433,7 @@
       return {
         summary, dataset: {
           cameraKeys, activeCameraKeys: activeCameraKeys.length ? activeCameraKeys : cameraKeys, camPresent, timeSec, frameIndex, rawSpanMs, camOffsetMs, camPtsSec, camPtsOrigin, camVideoFrameIdx, camSeq, camDeltaSeq, expectedSeqStep,
-          camSyntheticMask, camSeqValid, camDeltaValid, camJumpMask, grippers, imu, pose, poseValidMask,
+          camSyntheticMask, camSeqValid, camDeltaValid, camJumpMask, grippers, imu, pose, poseValidMask, poseNames, isPicoPose,
           poseTrace: { left: trajectory(mL, pL, gL), right: trajectory(mR, pR, gR) },
           poseGaps: { left: poseLeftEnabled ? gapRanges(mL, timeSec, duration) : [], right: poseRightEnabled ? gapRanges(mR, timeSec, duration) : [] },
           timeline, frameAnomalyBitmask, sensorGapMask, notableFrames: Uint32Array.from(notable),

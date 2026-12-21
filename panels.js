@@ -585,7 +585,7 @@
       queue = queue.then(async () => {
         if (ac.signal.aborted || jobs.get(key) !== ac) return;
         const m = v.video, tile = app.tiles().find(x => x.video === m);
-        if (!tile || app.view() === 'analysis') { jobs.delete(key); updateStatus(); return; }
+        if (!tile || app.view() === 'analysis' || app.view() === 'spatial') { jobs.delete(key); updateStatus(); return; }
         const sc = el('canvas'), cov = el('div', { class: 'tactile-baseline-loading', text: app.t('qaTactilePending'), attrs: { role: 'status' } }), rec = { cover: cov, restore: null, key, gen };
         covers.set(m, rec); tile.wrap.append(cov);
         try {
@@ -618,8 +618,8 @@
     function resetViews() {
       removeViews();
       tools.hidden = !app.session()?.channels.some(c => c.group === 'tactile');
-      const tiles = mode === 'raw' || app.view() === 'analysis' || tools.hidden ? [] : app.tiles().filter(x => x.channel.group === 'tactile');
-      const allVis = app.view() === 'analysis' ? [] : app.tiles();
+      const tiles = mode === 'raw' || app.view() === 'analysis' || app.view() === 'spatial' || tools.hidden ? [] : app.tiles().filter(x => x.channel.group === 'tactile');
+      const allVis = app.view() === 'analysis' || app.view() === 'spatial' ? [] : app.tiles();
       for (const [k, j] of jobs) if (!tiles.some(x => x.channel.key === k)) { j.abort(); jobs.delete(k); }
       for (const [m, rec] of covers) { const tl = allVis.find(x => x.video === m); if (tl) tl.wrap.append(rec.cover); else { jobs.get(rec.key)?.abort(); jobs.delete(rec.key); rec.restore?.abort(); rec.cover.remove(); } }
       if (!tiles.length) { updateStatus(); return; }
@@ -668,155 +668,83 @@
     app.clock.subscribe(f => { if (mode !== 'raw') for (const v of views) draw(v, f.exact, false); });
   }
 
-  /* ── 3. Lazy Three.js 3D Spatial & IMU Panel ───────────────────────────── */
-  let threeP = null;
-  function loadThree() {
-    return threeP || (threeP = (async () => {
-      const sc = el('script', { src: new URL('vendor/three-offline.js', document.baseURI).href }), urls = [];
-      const u = s => { const x = URL.createObjectURL(new Blob([s], { type: 'text/javascript' })); urls.push(x); return x; };
-      try {
-        await new Promise((res, rej) => { sc.onload = res; sc.onerror = () => rej(new Error('3D unavailable')); document.head.append(sc); });
-        const { core, renderer, controls } = global.RDVThreeModules, cU = u(core), rU = u(renderer.replace(/(["'])\.\/three\.core\.min\.js\1/g, JSON.stringify(cU))), oU = u(controls.replace(/from\s*(['"])three\1/g, 'from ' + JSON.stringify(rU)));
-        const [T, { OrbitControls }] = await Promise.all([import(rU), import(oU)]);
-        return { T, OrbitControls };
-      } finally { sc.remove(); delete global.RDVThreeModules; urls.forEach(x => URL.revokeObjectURL(x)); }
-    })().catch(e => { threeP = null; throw e; }));
-  }
-
+  /* ── 3. 3588-Faithful Dual-Arm Spatial Trajectory & IMU Panel ──────────── */
   function installSpatial(app) {
-    const { t, number, percent, timeText } = app, root = el('section', { class: 'panel qa-spatial' });
-    let inst = null, obs = null, expanded = false, gen = 0;
-    const clear = () => { gen++; obs?.disconnect(); obs = null; inst?.dispose(); inst = null; root.replaceChildren(); root.remove(); };
-
-    function createScene({ T, OrbitControls }, stage, d, onImu, onLost) {
-      const cv = el('canvas'), gl = cv.getContext('webgl2', { alpha: true, antialias: true, powerPreference: 'low-power' });
-      if (!gl) throw 0;
-      cv.addEventListener('webglcontextlost', e => { e.preventDefault(); onLost(); });
-      const rd = new T.WebGLRenderer({ canvas: cv, context: gl, alpha: true, antialias: true });
-      rd.setPixelRatio(Math.min(devicePixelRatio || 1, 1.5)); rd.setClearColor(0, 0); rd.setScissorTest(true);
-      const pSc = new T.Scene(), iSc = new T.Scene(), cam = new T.PerspectiveCamera(48, 1, 0.001, 1000), iCam = new T.PerspectiveCamera(40, 1, 0.01, 30);
-      const hasP = d.poseTrace.left.min !== null || d.poseTrace.right.min !== null, hasI = d.imu.hasOrientation;
-      const turn = new T.Quaternion().setFromAxisAngle(new T.Vector3(1, 0, 0), -Math.PI / 2);
-      const setP = (a, o, v) => v.set(a[o], a[o + 2], -a[o + 1]);
-      const eu = new T.Euler(), col = new T.Color(), vec = new T.Vector3(), orig = new T.Vector3(), rq = new T.Quaternion(), box = new T.Box3(), mk = {};
-      let ctrl = null, rsz = null, rszRaf = 0, act = false, lastI = -1, lastDrawAt = 0, W = 1, H = 1, body = null, acc = null;
-      const draw = () => {
-        if (!act || !W || !H) return;
-        rd.setViewport(0, 0, W, H); rd.setScissor(0, 0, W, H); rd.clear();
-        if (hasP) rd.render(pSc, cam);
-        if (hasI) { const sz = hasP ? Math.min(170, Math.floor(W * 0.38), H) : Math.min(W, H), x = hasP ? W - sz : Math.floor((W - sz) / 2); rd.setViewport(x, 0, sz, sz); rd.setScissor(x, 0, sz, sz); rd.render(iSc, iCam); }
-      };
-      const dispose = () => { if (rszRaf) { cancelAnimationFrame(rszRaf); rszRaf = 0; } rsz?.disconnect(); ctrl?.dispose(); [pSc, iSc].forEach(s => { s.traverse(n => { n.geometry?.dispose(); (Array.isArray(n.material) ? n.material : [n.material]).forEach(m => m?.dispose()); }); s.clear(); }); rd.dispose(); rd.forceContextLoss(); cv.remove(); cv.width = cv.height = 0; };
-      try {
-        if (hasP) {
-          const pal = { left: ['#214787', '#6edcc8'], right: ['#a34822', '#efc455'] };
-          for (const s of ['left', 'right']) {
-            const tr = d.poseTrace[s]; if (!tr.min) continue;
-            box.expandByPoint(setP(tr.min, 0, vec)); box.expandByPoint(setP(tr.max, 0, vec));
-            const v = new Float32Array(tr.position.length), c = new Float32Array(tr.position.length), lo = new T.Color(pal[s][0]), hi = new T.Color(pal[s][1]), sp = tr.angleMax - tr.angleMin;
-            for (let i = 0; i < tr.angle.length; i++) { setP(tr.position, i * 3, vec).toArray(v, i * 3); const f = sp > 0 ? clamp((tr.angle[i] - tr.angleMin) / sp, 0, 1) : 0.45; col.copy(lo).lerp(hi, Number.isFinite(f) ? f : 0.45).toArray(c, i * 3); }
-            const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(v, 3)); g.setAttribute('color', new T.BufferAttribute(c, 3));
-            pSc.add(new T.LineSegments(g, new T.LineBasicMaterial({ vertexColors: true })));
-            mk[s] = new T.Group(); mk[s].add(new T.AxesHelper(0.13), new T.Mesh(new T.SphereGeometry(0.017, 12, 8), new T.MeshBasicMaterial({ color: hi }))); pSc.add(mk[s]);
-          }
-          const ctr = box.getCenter(new T.Vector3()), ext = Math.max(0.75, box.getSize(new T.Vector3()).length()), gr = new T.GridHelper(ext * 2.8, 14, 0x788d7c, 0x728778);
-          gr.position.set(ctr.x, Math.min(0, box.min.y), ctr.z); pSc.add(gr, new T.AxesHelper(ext * 0.28));
-          cam.position.copy(ctr).addScaledVector(new T.Vector3(1.2, 0.85, 1.15), ext);
-          ctrl = new OrbitControls(cam, cv); ctrl.target.copy(ctr); ctrl.update(); ctrl.saveState(); ctrl.addEventListener('change', draw);
-        }
-        if (hasI) {
-          body = new T.Group(); body.add(new T.Mesh(new T.BoxGeometry(0.95, 0.34, 0.66), new T.MeshBasicMaterial({ color: 0x76ae86, transparent: true, opacity: 0.75 })), new T.AxesHelper(0.95));
-          acc = new T.ArrowHelper(new T.Vector3(0, 1, 0), orig, 1.1, 0xd9924c, 0.22, 0.1);
-          iSc.add(body, new T.ArrowHelper(new T.Vector3(0, -1, 0), orig, 0.95, 0x668ccf, 0.23, 0.1), acc);
-          iCam.position.set(2.45, 1.45, 2.9); iCam.lookAt(orig);
-        }
-        stage.prepend(cv);
-        rsz = new ResizeObserver(() => {
-          if (rszRaf) return;
-          rszRaf = requestAnimationFrame(() => {
-            rszRaf = 0;
-            W = stage.clientWidth; H = stage.clientHeight;
-            if (W && H) { rd.setSize(W, H); cam.aspect = W / H; cam.updateProjectionMatrix(); draw(); }
-          });
-        });
-        rsz.observe(stage);
-      } catch (e) { dispose(); throw e; }
-      return {
-        dispose, reset() { ctrl?.reset(); }, visible(v) { act = v; if (v) { lastI = -1; lastDrawAt = 0; } },
-        frame(ev) {
-          if (!act || ev.data !== d || ev.index < 0 || ev.index === lastI) return;
-          const now = performance.now();
-          if (ev.playing && !ev.exact && now - lastDrawAt < 33) return;
-          lastDrawAt = now;
-          const i = lastI = ev.index;
-          for (const s of ['left', 'right']) {
-            if (!mk[s]) continue; mk[s].visible = d.poseValidMask[s][i] === 1; if (!mk[s].visible) continue;
-            setP(d.pose[s].position, i * 3, mk[s].position);
-            const q = d.pose[s].quaternion, qo = i * 4;
-            mk[s].quaternion.copy(turn); if (Number.isFinite(q[qo]) && Number.isFinite(q[qo + 3])) mk[s].quaternion.multiply(rq.fromArray(q, qo));
-          }
-          if (body) {
-            const r = d.imu.orientation[i * 3], p = d.imu.orientation[i * 3 + 1], y = d.imu.orientation[i * 3 + 2], ok = Number.isFinite(r);
-            body.visible = ok; acc.visible = ok && d.imu.accelNorm[i] > 0;
-            if (ok) { body.quaternion.copy(turn).multiply(rq.setFromEuler(eu.set(r, p, y, 'ZYX'))); if (acc.visible) { acc.setDirection(vec.set(d.imu.ax[i], d.imu.ay[i], d.imu.az[i]).normalize().applyQuaternion(body.quaternion)); acc.setLength(Math.min(1.8, d.imu.accelNorm[i]), 0.22, 0.1); } }
-            onImu(ok ? [r, p, y] : null);
-          }
-          draw();
-        }
-      };
-    }
+    const { t, number, percent, timeText } = app, root = el('section', { class: 'qa-spatial-wrap' });
+    let stage = null, obs = null, expanded = false;
+    const clear = () => { obs?.disconnect(); obs = null; stage?.dispose(); stage = null; root.replaceChildren(); root.remove(); };
+    const resolvePoseDataset = () => {
+      const d = app.dataset(), csvD = app.session()?.csvPoseDataset || null;
+      const hasManPose = Boolean(d?.poseTrace?.left?.min || d?.poseTrace?.right?.min);
+      if (hasManPose) return d;
+      if (csvD && (csvD.poseTrace?.left?.min || csvD.poseTrace?.right?.min)) return csvD;
+      return d || csvD;
+    };
 
     function render() {
       clear();
-      const d = app.dataset(), view = app.view(), qa = app.session()?.qa;
-      if (!d || !qa || (view !== 'analysis' && view !== 'linked')) return;
-      const linked = view === 'linked'; $(linked ? 'linkedPoseMount' : 'analysisPoseMount').append(root);
-      const head = el('header', {}, el('h3', { text: t('qaSpatial') }));
-      if (linked) head.append(el('button', { id: 'spatialToggle', class: 'btn', text: t(expanded ? 'qaSpatialClose' : 'qaSpatialOpen'), attrs: { 'aria-expanded': String(expanded) }, on: { click: () => { expanded = !expanded; render(); } } }));
-      root.append(head); if (linked && !expanded) return;
-      const diag = el('div', { class: 'qa-spatial-diagnosis' });
-      if (Number.isFinite(qa.meanAccelNorm)) diag.append(el('div', { text: 'IMU ‖a‖: ' + qa.meanAccelNorm.toFixed(2) + ' g' }));
-      if (qa.poseEnabled) diag.append(el('div', { text: (app.lang() === 'zh' ? '最大步长: ' : 'Max step: ') + number(qa.maxPoseStepM, 3) + ' m' }));
-      if (qa.count.poseDr) diag.append(el('div', { text: 'IMU-DR: ' + qa.count.poseDr }));
-      if (qa.poseJumpCount) diag.append(el('button', { class: 'btn', text: (app.lang() === 'zh' ? 'Pose 跳变' : 'Pose jump') + ' (' + qa.poseJumpCount + ')', on: { click: () => app.seekFrame(qa.poseJumpFrames.find(i => i > app.clock.current.index) ?? qa.poseJumpFrames[0]) } }));
-      if (qa.count.poseMissing) diag.append(el('strong', { text: t('qaSpatialNoPose') }));
-      for (const s of ['left', 'right']) {
-        const en = s === 'left' ? qa.poseLeftEnabled : qa.poseRightEnabled;
-        const lbl = (s === 'left' ? t('qaLeftArm') : t('qaRightArm')) + ' · ' + (en ? percent(qa.count[s === 'left' ? 'poseLeft' : 'poseRight'] / qa.frames) : t('qaUnconfigured'));
-        const gaps = d.poseGaps[s], blk = el('div', { class: 'qa-pose-side' }, el('b', { text: lbl }));
-        if (gaps.length) {
-          const ul = el('ul'); let n = 0; const mb = el('button', { class: 'btn', text: t('qaSpatialMore') });
-          const more = () => { for (const end = Math.min(n + 20, gaps.length); n < end; n++) { const g = gaps[n]; ul.append(el('li', {}, el('button', { class: 'table-link', text: timeText(g.start, 3) + ' → ' + timeText(g.end, 3), on: { click: () => app.seekFrame(g.from) } }))); } mb.hidden = n === gaps.length; };
-          mb.addEventListener('click', more); more(); blk.append(el('details', {}, el('summary', { text: t('qaSpatialSegments', { n: gaps.length }) }), ul, mb));
-        }
-        diag.append(blk);
+      const s = app.session(), view = app.view();
+      if (!s || (view !== 'spatial' && view !== 'analysis' && view !== 'linked')) return;
+      const d = resolvePoseDataset();
+      const qa = d?.isCsvFallback ? d.summary : (s.qa || d?.summary || null);
+      const linked = view === 'linked', isFullTab = view === 'spatial';
+      const mountId = isFullTab ? 'spatialStageMount' : linked ? 'linkedPoseMount' : 'analysisPoseMount';
+      $(mountId).append(root);
+
+      if (linked) {
+        const bar = el('div', { class: 'panel qa-spatial-collapse-bar' },
+          el('strong', { text: t('qaSpatial') }),
+          el('button', { id: 'spatialToggle', class: 'btn', text: t(expanded ? 'qaSpatialClose' : 'qaSpatialOpen'), attrs: { 'aria-expanded': String(expanded) }, on: { click: () => { expanded = !expanded; render(); } } })
+        );
+        root.append(bar);
+        if (!expanded) return;
       }
-      root.append(diag);
-      const hasP = qa.count.poseLeft || qa.count.poseRight;
-      if (!hasP && !d.imu.hasOrientation) { root.append(el('p', { class: 'qa-muted', text: t('qaSpatialNoImu') })); return; }
-      const stage = el('div', { id: 'spatialStage', class: 'qa-spatial-stage' + (hasP ? '' : ' imu-only') }), ban = el('p', { class: 'qa-spatial-state', text: t('qaSpatialLoading') }), st = el('span', { class: 'qa-spatial-reading' }), rst = el('button', { id: 'spatialReset', class: 'btn', text: t('qaSpatialReset'), disabled: true, on: { click: () => inst?.reset() } });
-      if (hasP) head.append(rst);
-      if (d.imu.hasOrientation) { stage.append(st); root.append(stage, el('p', { class: 'qa-spatial-foot', text: t('qaSpatialImuHint') })); } else root.append(stage);
-      stage.append(ban); if (hasP) root.append(el('p', { class: 'qa-spatial-foot', text: t('qaSpatialGripColor') }));
-      const rid = gen; let pend = false, fail = false;
-      obs = new IntersectionObserver(async ([en]) => {
-        const vis = en.isIntersecting;
-        if (inst && rid === gen) { inst.visible(vis); if (vis) inst.frame(app.clock.current); return; }
-        if (!vis || pend || fail || rid !== gen) return;
-        pend = true;
-        try {
-          const three = await loadThree(); if (rid !== gen) return;
-          const RAD = 180 / Math.PI;
-          inst = createScene(three, stage, d, o => { st.textContent = 'IMU · ' + (o ? (o[0] * RAD).toFixed(1) + '°/' + (o[1] * RAD).toFixed(1) + '°/' + (o[2] * RAD).toFixed(1) + '°' : t('qaSpatialNoImu')); }, () => { ban.hidden = false; ban.textContent = t('qaSpatialUnsupported'); stage.classList.add('spatial-fallback'); });
-          rst.disabled = false; ban.hidden = true; stage.dataset.ready = 'true'; inst.visible(vis); if (vis) inst.frame(app.clock.current);
-        } catch { if (rid === gen) { fail = true; ban.textContent = t('qaSpatialUnsupported'); stage.classList.add('spatial-fallback'); } }
-        finally { pend = false; }
+
+      if (qa) {
+        const diag = el('div', { class: 'qa-spatial-diagnosis' });
+        if (Number.isFinite(qa.meanAccelNorm)) diag.append(el('div', { text: 'IMU ‖a‖: ' + qa.meanAccelNorm.toFixed(2) + ' g' }));
+        if (qa.poseEnabled) {
+          diag.append(el('div', { text: (app.lang() === 'zh' ? '最大步长: ' : 'Max step: ') + number(qa.maxPoseStepM, 3) + ' m' }));
+          if (qa.count?.poseDr) diag.append(el('div', { text: 'IMU-DR: ' + qa.count.poseDr }));
+          if (qa.poseJumpCount) diag.append(el('button', { class: 'btn', text: (app.lang() === 'zh' ? 'Pose 跳变' : 'Pose jump') + ' (' + qa.poseJumpCount + ')', on: { click: () => app.seekFrame(qa.poseJumpFrames.find(i => i > app.clock.current.index) ?? qa.poseJumpFrames[0]) } }));
+          if (qa.count?.poseMissing) diag.append(el('strong', { text: t('qaSpatialNoPose') }));
+          for (const sd of ['left', 'right']) {
+            const en = sd === 'left' ? qa.poseLeftEnabled : qa.poseRightEnabled;
+            const cnt = qa.count?.[sd === 'left' ? 'poseLeft' : 'poseRight'] || 0;
+            const lbl = (sd === 'left' ? t('qaLeftArm') : t('qaRightArm')) + ' · ' + (en ? percent(cnt / Math.max(1, qa.frames)) : t('qaUnconfigured'));
+            const gaps = d?.poseGaps?.[sd] || [], blk = el('div', { class: 'qa-pose-side' }, el('b', { text: lbl }));
+            if (gaps.length) {
+              const ul = el('ul'); let k = 0; const mb = el('button', { class: 'btn', text: t('qaSpatialMore') });
+              const more = () => { for (const end = Math.min(k + 20, gaps.length); k < end; k++) { const g = gaps[k]; ul.append(el('li', {}, el('button', { class: 'table-link', text: timeText(g.start, 3) + ' → ' + timeText(g.end, 3), on: { click: () => d.isCsvFallback ? app.seek(g.start) : app.seekFrame(g.from) } }))); } mb.hidden = k === gaps.length; };
+              mb.addEventListener('click', more); more(); blk.append(el('details', {}, el('summary', { text: t('qaSpatialSegments', { n: gaps.length }) }), ul, mb));
+            }
+            diag.append(blk);
+          }
+        }
+        if (diag.childNodes.length) root.append(diag);
+      }
+
+      if (!global.NeoteSpatialStage) {
+        root.append(el('p', { class: 'qa-muted', text: t('qaSpatialUnsupported') }));
+        return;
+      }
+      stage = global.NeoteSpatialStage.createStage(app, root, {
+        compact: linked,
+        showTelemetry: isFullTab || view === 'analysis',
+        getDataset: resolvePoseDataset
       });
-      obs.observe(stage);
+      stage.onFrame(app.clock.current);
+      obs = new IntersectionObserver(([en]) => {
+        if (!stage) return;
+        stage.setVisible(en.isIntersecting);
+        if (en.isIntersecting) stage.onFrame(app.clock.current);
+      });
+      obs.observe(stage.root);
     }
+
     app.on('data', render); app.on('view', render); app.on('locale', render);
     app.on('release', () => { expanded = false; clear(); });
-    app.clock.subscribe(f => inst?.frame(f));
+    app.clock.subscribe(f => stage?.onFrame(f));
   }
 
   /* ── 4. Parallel Batch QA & IndexedDB Annotation Store ─────────────────── */

@@ -352,6 +352,138 @@
   const csvText = rows => rows.map(r => r.map(v => { if (v == null) return ''; let s = String(v); if (typeof v === 'string' && /^[\s\r\n]*[=+@-]/.test(s)) s = "'" + s; return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n') + '\r\n';
 
   /* ── 3588 Metadata & Dataset Normalization ─────────────────────────────── */
+  function parseTrackerInfo(calib) {
+    if (!calib || typeof calib !== 'object') return null;
+    const cal = calib.calibration && typeof calib.calibration === 'object' ? calib.calibration : null;
+    const picoCal = calib.pico_calibration && typeof calib.pico_calibration === 'object' ? calib.pico_calibration : null;
+    const bindings = calib.bindings && typeof calib.bindings === 'object' ? calib.bindings : null;
+    const serialHint = [bindings?.left, bindings?.right, calib.reference_serial, cal?.reference_serial, picoCal?.reference_serial].filter(Boolean).join(' ');
+    const isPico = calib.provider === 'pico' || calib.coordinate_frame === 'pico_raw_meters_xyzw' || cal?.source === 'pico_episode_v1' || !!picoCal || /pico/i.test(serialHint);
+    const activeCal = isPico ? (picoCal || cal) : cal;
+    return {
+      provider: isPico ? 'pico' : (calib.provider || 'vive'),
+      isPico,
+      isOpenXR: isPico || calib.coordinate_frame === 'pico_raw_meters_xyzw',
+      coordinateFrame: calib.coordinate_frame || (isPico ? 'pico_raw_meters_xyzw' : 'right_handed_z_up'),
+      calibrated: Boolean(activeCal?.calibrated),
+      originArm: activeCal?.origin_arm || calib.origin_arm || '',
+      referenceSerial: activeCal?.reference_serial || calib.reference_serial || '',
+      bindings,
+      boundChannels: Array.isArray(calib.bound_channels) ? calib.bound_channels : [],
+      picoState: calib.pico_state || null,
+      picoEpisodeId: calib.pico_episode_id || null,
+      calibration: activeCal,
+      raw: calib
+    };
+  }
+  function parsePoseCsvDataset(leftText, rightText, fallbackFps = 30) {
+    const parseSide = text => {
+      if (!text) return null;
+      const rows = parseCsv(text);
+      if (rows.length < 2) return null;
+      const hdr = rows[0].map(colKey);
+      const col = (...names) => names.map(n => hdr.indexOf(n)).find(i => i >= 0) ?? -1;
+      const iT = col('timestamp_ms', 'receipt_ns', 'time_s', 't');
+      const iX = col('pos_x', 'x', 'px'), iY = col('pos_y', 'y', 'py'), iZ = col('pos_z', 'z', 'pz');
+      const iQX = col('rot_qx', 'qx'), iQY = col('rot_qy', 'qy'), iQZ = col('rot_qz', 'qz'), iQW = col('rot_qw', 'qw');
+      const iVal = col('valid', 'tracker_valid'), iStat = col('status'), iMode = col('tracking_mode'), iSrc = col('source_id', 'name', 'serial');
+      if (iT < 0 || iX < 0 || iY < 0 || iZ < 0) return null;
+      const isNs = hdr[iT] === 'receipt_ns', isSec = hdr[iT] === 'time_s' || hdr[iT] === 't';
+      const pts = []; let name = null, isPico = false;
+      for (let r = 1; r < rows.length; r++) {
+        const row = rows[r];
+        if (iStat >= 0 && row[iStat] && row[iStat].trim() !== 'pose') continue;
+        const tv = parseNum(row[iT]); if (tv === null) continue;
+        const tSec = isNs ? tv / 1e9 : isSec ? tv : tv / 1e3;
+        const x = parseNum(row[iX]), y = parseNum(row[iY]), z = parseNum(row[iZ]);
+        const valid = (iVal < 0 || row[iVal] === '' || row[iVal] === '1' || row[iVal] === 'true') && x !== null && y !== null && z !== null;
+        const qx = iQX >= 0 ? parseNum(row[iQX]) : null, qy = iQY >= 0 ? parseNum(row[iQY]) : null;
+        const qz = iQZ >= 0 ? parseNum(row[iQZ]) : null, qw = iQW >= 0 ? parseNum(row[iQW]) : null;
+        const mode = iMode >= 0 ? (row[iMode] || '').trim() : '';
+        const src = iSrc >= 0 ? (row[iSrc] || '').trim() : '';
+        if (!name && src) name = src;
+        if (mode === 'pico_pose' || /pico/i.test(src) || isNs) isPico = true;
+        pts.push({ tSec, valid, pos: valid ? [x, y, z] : null, quat: valid && qx !== null && qy !== null && qz !== null && qw !== null ? [qx, qy, qz, qw] : null, dr: mode === 'imu_dr', interp: mode === 'interpolated' });
+      }
+      if (!pts.length) return null;
+      pts.sort((a, b) => a.tSec - b.tSec);
+      return { pts, name, isPico };
+    };
+    const l = parseSide(leftText), r = parseSide(rightText);
+    if (!l && !r) return null;
+    const base = (l && (!r || l.pts.length >= r.pts.length)) ? l.pts : r.pts;
+    const n = base.length, t0 = Math.min(l ? l.pts[0].tSec : Infinity, r ? r.pts[0].tSec : Infinity);
+    const timeSec = new Float64Array(n), frameIndex = new Int32Array(n);
+    for (let i = 0; i < n; i++) { timeSec[i] = base[i].tSec - t0; frameIndex[i] = i; }
+    const poseValidMask = { left: new Uint8Array(n), right: new Uint8Array(n) };
+    const pose = {};
+    const poseTotalDistM = { left: 0, right: 0 }, posePeakSpeedMps = { left: 0, right: 0 };
+    const poseTrace = {}, poseGaps = {};
+    let poseLeft = 0, poseRight = 0, poseDr = 0;
+    for (const [side, src] of [['left', l], ['right', r]]) {
+      const pos = new Float32Array(n * 3).fill(NaN), quat = new Float32Array(n * 4).fill(NaN);
+      const cum = new Float32Array(n), spd = new Float32Array(n).fill(NaN), seg = new Int32Array(n).fill(-1);
+      const drMask = new Uint8Array(n), interpMask = new Uint8Array(n);
+      let mnx = Infinity, mny = Infinity, mnz = Infinity, mxx = -Infinity, mxy = -Infinity, mxz = -Infinity;
+      const trace = [];
+      if (src) {
+        const sp = src.pts; let j = 0, dist = 0, peak = 0, segId = 0, prevI = -1;
+        for (let i = 0; i < n; i++) {
+          const tgt = timeSec[i] + t0;
+          while (j + 1 < sp.length && Math.abs(sp[j + 1].tSec - tgt) <= Math.abs(sp[j].tSec - tgt)) j++;
+          const pt = sp[j];
+          const ok = pt && pt.valid && Math.abs(pt.tSec - tgt) <= 0.12;
+          if (!ok) { if (prevI >= 0) { segId++; prevI = -1; } cum[i] = dist; continue; }
+          poseValidMask[side][i] = 1;
+          pos.set(pt.pos, i * 3);
+          if (pt.quat) {
+            const ln = Math.hypot(pt.quat[0], pt.quat[1], pt.quat[2], pt.quat[3]);
+            if (ln > 0) quat.set([pt.quat[0] / ln, pt.quat[1] / ln, pt.quat[2] / ln, pt.quat[3] / ln], i * 4);
+          }
+          drMask[i] = pt.dr ? 1 : 0; interpMask[i] = pt.interp ? 1 : 0;
+          if (pt.dr) poseDr++;
+          if (side === 'left') poseLeft++; else poseRight++;
+          const [x, y, z] = pt.pos;
+          if (x < mnx) mnx = x; if (x > mxx) mxx = x; if (y < mny) mny = y; if (y > mxy) mxy = y; if (z < mnz) mnz = z; if (z > mxz) mxz = z;
+          if (prevI >= 0) {
+            const po = prevI * 3, st = Math.hypot(x - pos[po], y - pos[po + 1], z - pos[po + 2]), dt = timeSec[i] - timeSec[prevI];
+            dist += st;
+            if (dt > 0) { const v = st / dt; spd[i] = v; if (v > peak && st <= 0.5) peak = v; }
+            trace.push(pos[po], pos[po + 1], pos[po + 2], x, y, z);
+          } else spd[i] = 0;
+          prevI = i; cum[i] = dist; seg[i] = segId;
+        }
+        poseTotalDistM[side] = dist; posePeakSpeedMps[side] = peak;
+      }
+      pose[side] = { position: pos, quaternion: quat, cumulativeM: cum, speedMps: spd, segment: seg, drMask, interpMask };
+      poseTrace[side] = { position: Float32Array.from(trace), angle: new Float32Array(trace.length / 3).fill(NaN), min: Number.isFinite(mnx) ? [mnx, mny, mnz] : null, max: Number.isFinite(mxx) ? [mxx, mxy, mxz] : null, angleMin: null, angleMax: null };
+      poseGaps[side] = [];
+      if (src) {
+        for (let i = 0; i < n;) {
+          if (poseValidMask[side][i]) { i++; continue; }
+          const f = i; while (i < n && !poseValidMask[side][i]) i++;
+          poseGaps[side].push({ from: f, to: i - 1, start: timeSec[f], end: i < n ? timeSec[i] : timeSec[n - 1] });
+        }
+      }
+    }
+    const elapsed = n > 1 ? timeSec[n - 1] - timeSec[0] : 0;
+    const fps = n > 1 && elapsed > 0 ? (n - 1) / elapsed : fallbackFps;
+    const duration = Math.max(1e-3, elapsed + 1 / fps);
+    const poseNames = { left: l?.name || null, right: r?.name || null };
+    const isPicoPose = Boolean(l?.isPico || r?.isPico);
+    const emptyGrip = () => ({ angleDeg: new Float32Array(n).fill(NaN), buttonPressed: new Uint8Array(n), flags: new Uint8Array(n) });
+    return {
+      isCsvFallback: true,
+      timeSec, frameIndex, pose, poseValidMask, poseTrace, poseGaps, poseNames, isPicoPose,
+      grippers: { umi_left: emptyGrip(), umi_right: emptyGrip() },
+      imu: { hasOrientation: false, orientation: new Float32Array(0), accelNorm: new Float32Array(0), ax: new Float32Array(0), ay: new Float32Array(0), az: new Float32Array(0), flags: new Uint8Array(0) },
+      summary: {
+        frames: n, duration, fps, poseEnabled: poseLeft > 0 || poseRight > 0, poseLeftEnabled: poseLeft > 0, poseRightEnabled: poseRight > 0,
+        count: { poseLeft, poseRight, poseMissing: 0, poseDr }, poseJumpCount: 0, maxPoseStepM: 0, poseJumpFrames: [],
+        poseNames, isPicoPose, poseTotalDistM, posePeakSpeedMps, meanAccelNorm: null
+      }
+    };
+  }
   function parseSessionMeta(meta, info, sealed, calib) {
     const cameras = Object.create(null);
     const add = (k, r) => { if (!k || !r) return; const sp = resolveRole(k); cameras[k] = r; if (sp) cameras[sp.role] = cameras[sp.channel] = r; };
@@ -361,11 +493,12 @@
     const triggerHz = positive(info?.trigger_hz ?? meta?.trigger_hz), outputFps = positive(info?.output_fps ?? meta?.output_fps ?? meta?.fps_config ?? meta?.fps);
     const align = info?.camera_alignment || meta?.camera_alignment || null;
     const validForTraining = typeof info?.valid_for_training === 'boolean' ? info.valid_for_training : typeof meta?.valid_for_training === 'boolean' ? meta.valid_for_training : typeof sealed?.valid_for_training === 'boolean' ? sealed.valid_for_training : null;
+    const resolvedCalib = calib || info?.tracker_calibration || meta?.tracker_calibration || null;
     return {
       cameras, triggerHz, outputFps, align, syncLimitMs: align?.max_allowed_span_ns ? align.max_allowed_span_ns / 1e6 : null,
       validForTraining, qualityLabels: info?.quality?.labels || meta?.quality?.labels || [],
       cadence: triggerHz && outputFps ? triggerHz + '→' + outputFps : null, rfWindow: info?.rf_window || meta?.rf_window || null,
-      sealStatus: sealed?.status || null, trackerCalib: calib || null,
+      sealStatus: sealed?.status || null, trackerCalib: resolvedCalib, trackerInfo: parseTrackerInfo(resolvedCalib),
       is3588V3: info?.schema === 'refactor.k7c.dataset.v1' || !!align?.max_allowed_span_ns || Array.isArray(list)
     };
   }
@@ -528,10 +661,32 @@
     qaTactileAuto: ['自动选静帧基准', 'Auto baseline'], qaTactile: ['触觉增强', 'Tactile'], qaTactileRaw: ['原图', 'Raw'], qaTactileDiff: ['差分', 'Diff'], qaTactileHeat: ['热力', 'Heat'],
     qaTactileBase: ['以当前帧为基准', 'Use current'], qaTactileGain: ['灵敏度', 'Gain'], qaTactilePending: ['采样基准…', 'Sampling…'], qaTactileBaseline: ['基准帧 {time}', 'Base {time}'],
     qaTactileUnavailable: ['部分触觉基准读取失败。', 'Some baselines failed.'], qaTactileReadError: ['触觉读取失败。', 'Tactile read failed.'],
-    qaSpatial: ['3D 轨迹与姿态', '3D Pose & IMU'], qaSpatialOpen: ['展开 3D', 'Show 3D'], qaSpatialClose: ['收起 3D', 'Hide 3D'],
-    qaSpatialReset: ['复位视角', 'Reset'], qaSpatialLoading: ['加载 3D 组件…', 'Loading 3D…'], qaSpatialUnsupported: ['WebGL 2 不可用。', 'WebGL 2 unavailable.'],
-    qaSpatialNoPose: ['存在轨迹丢失', 'Pose outages'], qaSpatialNoImu: ['无可用姿态', 'No attitude'], qaSpatialImuHint: ['加速度校正倾角，偏航为相对估计。', 'Accel tilt, relative yaw.'],
-    qaSpatialSegments: ['丢失段 ({n})', 'Outages ({n})'], qaSpatialMore: ['更多', 'More'], qaSpatialGripColor: ['轨迹颜色代表夹爪开合度', 'Color = gripper angle'],
+    qaSpatial: ['双臂空间轨迹', 'Dual-Arm Trajectory'], qaSpatialTab: ['3D 轨迹', '3D Trajectory'],
+    qaSpatialOpen: ['展开 3D 轨迹', 'Show 3D'], qaSpatialClose: ['收起 3D', 'Hide 3D'],
+    qaSpatialReset: ['复位视角', 'Reset view'], qaSpatialLoading: ['加载 3D 舞台…', 'Loading 3D stage…'], qaSpatialUnsupported: ['WebGL 不可用，已切换 2D 投影。', 'WebGL unavailable; 2D fallback active.'],
+    qaSpatialWorldAxes: ['世界坐标轴', 'World axes'], qaSpatialBodyAxes: ['单体坐标系', 'Body axes'],
+    qaSpatialClear: ['清空轨迹', 'Clear trail'], qaSpatialRestoreTrail: ['恢复全程', 'Full trail'], qaSpatialExport: ['导出轨迹', 'Export CSV'],
+    qaSpatialAuto: ['自动识别', 'Auto'], qaSpatialModeReplay: ['回放累积', 'Replay'], qaSpatialModeFull: ['完整轨迹', 'Full path'], qaSpatialModeTail: ['滑动拖尾', 'Tail 3s'],
+    qaSpatialColorArm: ['双臂配色', 'Arms'], qaSpatialColorSpeed: ['速度热力', 'Speed'], qaSpatialColorGrip: ['夹爪开合', 'Gripper'],
+    qaSpatialCam3d: ['3D 默认', '3D'], qaSpatialCamTop: ['顶视', 'Top'], qaSpatialCamFront: ['正视', 'Front'], qaSpatialCamSide: ['侧视', 'Side'],
+    qaSpatialAutoFrame: ['自动框选', 'Auto-fit'], qaSpatialGhost: ['全程预览', 'Ghost'],
+    qaSpatialLeftShort: ['左臂', 'Left'], qaSpatialRightShort: ['右臂', 'Right'],
+    qaSpatialOpenXrCal: ['OpenXR · 已标定', 'OpenXR · Calibrated'], qaSpatialOpenXrRaw: ['OpenXR · 原始空间', 'OpenXR · Raw Space'],
+    qaSpatialViveCal: ['右手系 Z 轴向上 · 已标定', 'Z-Up · Calibrated'], qaSpatialViveRaw: ['右手系 Z 轴向上 · 原始基站系', 'Z-Up · Raw Lighthouse'],
+    qaSpatialWorldXyz: ['世界 XYZ (m)', 'World XYZ (m)'], qaSpatialQuatWxyz: ['四元数 w x y z', 'Quat w x y z'],
+    qaSpatialEuler: ['横滚 / 俯仰 / 偏航 (°)', 'Roll / Pitch / Yaw (°)'], qaSpatialSpeed: ['实时速度 / 累计里程', 'Speed / Distance'],
+    qaSpatialRelTitle: ['右手相对左手实时位姿', 'Right-to-Left Relative Pose'],
+    qaSpatialRelDelta: ['世界 ΔX / ΔY / ΔZ (m)', 'World ΔXYZ (m)'], qaSpatialRelLocal: ['左手系 XYZ (m)', 'In Left Frame (m)'], qaSpatialRelBase: ['双臂基线', 'Baseline'],
+    qaSpatialSeekHint: ['拖拽旋转 · Shift/右键平移 · 滚轮缩放 · 点击轨迹跳转帧', 'Drag orbit · Shift/Right-drag pan · Wheel zoom · Click trail to seek'],
+    qaSpatialExportDone: ['已导出 3588 双臂轨迹 CSV。', 'Exported dual-arm trajectory CSV.'],
+    qaSpatialClearNotice: ['已从当前帧重新累积轨迹，再次点击恢复全程。', 'Trail anchored at current frame; click again to restore full path.'],
+    qaSpatialNoPose: ['当前录制无空间追踪位姿。', 'No spatial tracker pose in session.'],
+    qaSpatialNoImu: ['当前录制无 3D 轨迹或 IMU 姿态数据。', 'No 3D trajectory or IMU orientation data.'],
+    qaSpatialSegments: ['{n} 段轨迹中断', '{n} pose gap(s)'], qaSpatialMore: ['显示更多', 'More'],
+    qaSpatialImuHint: ['Ego IMU 实时三维姿态（加速度校正倾角，偏航为相对估计）', 'Ego IMU live 3D orientation (accel tilt, relative yaw)'],
+    qaSpatialGripColor: ['颜色映射：双臂默认采用 3588 冰蓝/粉红，可切换速度热力或夹爪开合角。', 'Colors: 3588 Cyan/Pink default, or switch to Speed / Gripper heatmaps.'],
+    qaSpatialCalibInfo: ['标定信息', 'Calibration'], qaSpatialDrMode: ['IMU-DR 推算', 'IMU-DR'], qaSpatialOptical: ['光学锁定', 'Optical'], qaSpatialPicoPose: ['PICO 6DoF', 'PICO 6DoF'], qaSpatialInterp: ['插值', 'Interp'], qaSpatialOffline: ['丢失/无信号', 'Lost / Offline'],
+    qaSpatialEmptyHint: ['导入包含 Vive 或 PICO 轨迹数据的 3588 会话即可完整复现三维空间轨迹。', 'Open a 3588 session with Vive or PICO pose data to replay full 3D trajectories.'],
     qaCamSeqCol: ['帧号/步进', 'Seq/Δ'], qaCamOffCol: ['偏差(ms)', 'Offset(ms)'], qaMaxSpanTrace: ['最大时间差', 'Max spread'],
     qaBatchFolder: ['扫描文件夹', 'Scan folder'], qaBatchTar: ['批量 TAR', 'Batch TAR'], qaBatchCancel: ['停止', 'Stop'], qaBatchGrade: ['分级', 'Grade'],
     qaBatchAllGrades: ['全部分级', 'All grades'], qaBatchAllLabels: ['全部标签', 'All labels'], qaBatchExportList: ['导出 JSON', 'Export JSON'],
@@ -1584,5 +1739,5 @@
   global.TarReader = { readTar };
   global.RecordingAnalysis = { parseCsv, readTiming, readSignals, alignChannels, lowerBound, csvText, positive };
   global.RobotManifest = { bits, sensorFlags, defaults, loadThresholds, manifestEntry, run, cameraKey, lowerBound, nearest, mediaTime, annotationKey, rawAt, clock };
-  global.NeoteCore = { ROLES, resolveRole, isOverviewKey, isStereoSize, parseSessionMeta, $, $$, el, clamp, positive, safeFile, storeGet, storeSet, storeJson, storeSaveJson, safeBigIntDiff, MAX_POOL };
+  global.NeoteCore = { ROLES, resolveRole, isOverviewKey, isStereoSize, parseSessionMeta, parseTrackerInfo, parsePoseCsvDataset, $, $$, el, clamp, positive, safeFile, storeGet, storeSet, storeJson, storeSaveJson, safeBigIntDiff, MAX_POOL };
 })(globalThis);

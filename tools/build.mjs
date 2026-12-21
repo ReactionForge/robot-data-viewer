@@ -38,11 +38,11 @@ for (const [, asset] of html.matchAll(/(?:src|href)="([^"#]+\.(?:js|css))"/g)) {
     }
   }
 }
-if (html.includes('panels.js') && !existsSync('vendor/three-offline.js')) {
-  throw new Error('Missing lazy-loaded Three.js module');
+if (html.includes('panels.js') && !existsSync('vendor/tracker-puck-mesh.js')) {
+  throw new Error('Missing offline HTC Vive Tracker 3.0 mesh asset');
 }
 const strings = globalThis.ViewerStrings || {};
-for (const file of ['index.html', 'app.js', 'panels.js']) {
+for (const file of ['index.html', 'app.js', 'panels.js', 'spatial-stage.js']) {
   const src = readFileSync(file, 'utf8');
   for (const [, key] of src.matchAll(/data-(?:i18n|title|placeholder)="([^"]+)"/g)) {
     if (!strings[key]) throw new Error(file + ' references missing i18n key: ' + key);
