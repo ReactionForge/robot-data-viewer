@@ -46,14 +46,41 @@
     return { center, radius, count };
   }
 
-  function drawImuInset(ctx, d, idx, x0, y0, size, isZh) {
+  function readStagePalette() {
+    const cs = typeof getComputedStyle === 'function' && typeof document !== 'undefined'
+      ? getComputedStyle(document.documentElement) : null;
+    const v = (name, fb) => (cs && cs.getPropertyValue(name).trim()) || fb;
+    return {
+      grid: v('--spatial-grid', '#2c382f'),
+      arm: {
+        left: v('--spatial-arm-left', SM.ARM_COLORS.left),
+        right: v('--spatial-arm-right', SM.ARM_COLORS.right)
+      },
+      axis: [
+        v('--spatial-axis-x', SM.AXIS_COLORS[0]),
+        v('--spatial-axis-y', SM.AXIS_COLORS[1]),
+        v('--spatial-axis-z', SM.AXIS_COLORS[2])
+      ],
+      hudBg: v('--spatial-hud-bg', 'rgba(24, 30, 25, 0.88)'),
+      hudLine: v('--spatial-hud-line', '#47534a'),
+      hudText: v('--spatial-hud-text', '#f0f2e9'),
+      hudMuted: v('--spatial-hud-muted', '#b2bdaf'),
+      outline: v('--spatial-outline', 'rgba(16, 22, 18, 0.86)'),
+      originFill: v('--spatial-origin-fill', '#181d19'),
+      originStroke: v('--spatial-origin-stroke', '#cedec3'),
+      hoverRing: v('--spatial-hover-ring', '#f0f2e9'),
+      imuWire: v('--spatial-imu-wire', '#87c9ae')
+    };
+  }
+
+  function drawImuInset(ctx, d, idx, x0, y0, size, isZh, pal) {
     const ori = d?.imu?.orientation;
     if (!ori || idx < 0 || idx * 3 + 2 >= ori.length) return;
     const r = ori[idx * 3], p = ori[idx * 3 + 1], y = ori[idx * 3 + 2];
     const ok = Number.isFinite(r) && Number.isFinite(p) && Number.isFinite(y);
     ctx.save();
-    ctx.fillStyle = 'rgba(7, 16, 28, 0.78)';
-    ctx.strokeStyle = 'rgba(72, 108, 134, 0.45)';
+    ctx.fillStyle = pal.hudBg;
+    ctx.strokeStyle = pal.hudLine;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.roundRect(x0, y0, size, size + 24, 8);
@@ -81,7 +108,7 @@
         [-hw, -hd, hh], [hw, -hd, hh], [hw, hd, hh], [-hw, hd, hh]
       ].map(v => proj(rot(v)));
       const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
-      ctx.strokeStyle = '#67e8f9'; ctx.lineWidth = 1.25;
+      ctx.strokeStyle = pal.imuWire; ctx.lineWidth = 1.25;
       ctx.beginPath();
       for (const [a, b] of edges) { ctx.moveTo(verts[a][0], verts[a][1]); ctx.lineTo(verts[b][0], verts[b][1]); }
       ctx.stroke();
@@ -89,14 +116,14 @@
       const ax = [[0.95, 0, 0], [0, 0.95, 0], [0, 0, 0.95]];
       for (let k = 0; k < 3; k++) {
         const pt = proj(rot(ax[k]));
-        ctx.strokeStyle = SM.AXIS_COLORS[k]; ctx.lineWidth = 1.7;
+        ctx.strokeStyle = pal.axis[k]; ctx.lineWidth = 1.7;
         ctx.beginPath(); ctx.moveTo(o2[0], o2[1]); ctx.lineTo(pt[0], pt[1]); ctx.stroke();
       }
     }
     const RAD = 180 / Math.PI;
-    ctx.fillStyle = '#cbe0ec'; ctx.font = '600 10px system-ui, -apple-system, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = pal.hudText; ctx.font = '600 10px system-ui, -apple-system, sans-serif'; ctx.textAlign = 'center';
     ctx.fillText(isZh ? 'Ego IMU 姿态' : 'Ego IMU', cx, y0 + 13);
-    ctx.fillStyle = '#93b2c6'; ctx.font = '500 9.5px Consolas, monospace';
+    ctx.fillStyle = pal.hudMuted; ctx.font = '500 9.5px Consolas, monospace';
     ctx.fillText(ok ? (r * RAD).toFixed(0) + '° / ' + (p * RAD).toFixed(0) + '° / ' + (y * RAD).toFixed(0) + '°' : '—', cx, y0 + size + 14);
     ctx.restore();
   }
@@ -123,6 +150,7 @@
       drag: null, downPt: null, moved: false,
       w: 0, h: 0, dpr: 1,
       webgl: null, webglFailed: false,
+      palette: readStagePalette(),
       screenCache: [], // for click-to-seek / hover picking
       boundsCacheKey: '', boundsCache: null
     };
@@ -464,11 +492,13 @@
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
-      // 1. Reference ground grid (exact 3588 styling)
+      const pal = st.palette || (st.palette = readStagePalette());
+
+      // 1. Reference ground grid (theme-aware)
       const step = 2 ** Math.floor(Math.log2(radius / 3)), extent = step * 12;
       for (let i = -12; i <= 12; i++) {
-        line3([-extent, i * step, 0], [extent, i * step, 0], '#223445', 1);
-        line3([i * step, -extent, 0], [i * step, extent, 0], '#223445', 1);
+        line3([-extent, i * step, 0], [extent, i * step, 0], pal.grid, 1);
+        line3([i * step, -extent, 0], [i * step, extent, 0], pal.grid, 1);
       }
 
       // 2. Trajectories (optional ghost preview + active glowing trails + IMU-DR dashed overlay) + ground shadows
@@ -478,7 +508,7 @@
       const drawTrailRange = (s, sIdx, from, to, isGhost) => {
         const pm = d.poseValidMask[s], p = d.pose[s], pos = p.position, seg = p.segment, dr = p.drMask;
         const g = d.grippers?.[s === 'left' ? 'umi_left' : 'umi_right'];
-        const color = SM.ARM_COLORS[s];
+        const color = pal.arm[s];
         const span = to - from + 1;
         if (span <= 1) return;
         const stride = Math.max(1, Math.ceil(span / (isGhost ? 600 : 1800)));
@@ -550,7 +580,7 @@
             const rawPos = [p.position[o], p.position[o + 1], p.position[o + 2]];
             if (Number.isFinite(rawPos[0]) && Number.isFinite(rawPos[1]) && Number.isFinite(rawPos[2])) {
               const stagePos = SM.toStagePos(rawPos, openxr);
-              const color = SM.ARM_COLORS[s], ground = [stagePos[0], stagePos[1], 0];
+              const color = pal.arm[s], ground = [stagePos[0], stagePos[1], 0];
               const gp = project(ground);
               ctx.fillStyle = color + '38';
               ctx.beginPath(); ctx.ellipse(gp[0], gp[1], 10, 3.2, 0, 0, Math.PI * 2); ctx.fill();
@@ -593,14 +623,14 @@
             const dir = SM.rotateVec3ByQuat([ba[0] * 0.085, ba[1] * 0.085, ba[2] * 0.085], arm.unitQ);
             const ep = project([arm.pos[0] + dir[0], arm.pos[1] + dir[1], arm.pos[2] + dir[2]]);
             ctx.beginPath(); ctx.moveTo(bp[0], bp[1]); ctx.lineTo(ep[0], ep[1]);
-            ctx.strokeStyle = 'rgba(6, 14, 24, 0.72)'; ctx.lineWidth = 3.2; ctx.stroke();
-            ctx.strokeStyle = SM.AXIS_COLORS[i]; ctx.lineWidth = 1.6; ctx.stroke();
-            ctx.fillStyle = SM.AXIS_COLORS[i]; ctx.fillText(bodyLabels[i], ep[0] + 3, ep[1] - 2);
+            ctx.strokeStyle = pal.outline; ctx.lineWidth = 3.2; ctx.stroke();
+            ctx.strokeStyle = pal.axis[i]; ctx.lineWidth = 1.6; ctx.stroke();
+            ctx.fillStyle = pal.axis[i]; ctx.fillText(bodyLabels[i], ep[0] + 3, ep[1] - 2);
           }
         }
       }
 
-      // 5. Optional prominent world coordinate axes drawn ON TOP (exact 3588 style)
+      // 5. Optional prominent world coordinate axes drawn ON TOP (theme-aware)
       if (st.showWorldAxes) {
         const op = project([0, 0, 0]), axisLen = radius * 0.56;
         const worldAxes = openxr ? SM.OPENXR_WORLD_AXES : SM.VIVE_WORLD_AXES;
@@ -608,9 +638,9 @@
         ctx.lineCap = 'round'; ctx.font = '600 11.5px system-ui, -apple-system, sans-serif';
         worldAxes.forEach((ax, i) => {
           const ep = project([ax.vec[0] * axisLen, ax.vec[1] * axisLen, ax.vec[2] * axisLen]);
-          const col = SM.AXIS_COLORS[i];
+          const col = pal.axis[i];
           ctx.beginPath(); ctx.moveTo(op[0], op[1]); ctx.lineTo(ep[0], ep[1]);
-          ctx.strokeStyle = 'rgba(6, 14, 24, 0.86)'; ctx.lineWidth = 5; ctx.stroke();
+          ctx.strokeStyle = pal.outline; ctx.lineWidth = 5; ctx.stroke();
           ctx.strokeStyle = col; ctx.lineWidth = 2.6; ctx.stroke();
           const ang = Math.atan2(ep[1] - op[1], ep[0] - op[0]), head = 8.5;
           ctx.beginPath(); ctx.moveTo(ep[0], ep[1]);
@@ -619,21 +649,21 @@
           ctx.closePath(); ctx.fillStyle = col; ctx.fill();
           const lbl = isEn ? ax.en : ax.label, tw = ctx.measureText(lbl).width;
           const lx = ep[0] + Math.cos(ang) * 14 - tw / 2, ly = ep[1] + Math.sin(ang) * 14 + 4;
-          ctx.fillStyle = 'rgba(7, 16, 28, 0.85)'; ctx.strokeStyle = col + '99'; ctx.lineWidth = 1;
+          ctx.fillStyle = pal.hudBg; ctx.strokeStyle = col + '99'; ctx.lineWidth = 1;
           ctx.beginPath(); ctx.roundRect(lx - 4, ly - 11, tw + 8, 15, 4); ctx.fill(); ctx.stroke();
           ctx.fillStyle = col; ctx.fillText(lbl, lx, ly);
         });
         ctx.beginPath(); ctx.arc(op[0], op[1], 4.2, 0, Math.PI * 2);
-        ctx.fillStyle = '#09131e'; ctx.fill(); ctx.strokeStyle = '#e2eef8'; ctx.lineWidth = 2; ctx.stroke();
-        ctx.fillStyle = '#d8e6f2'; ctx.font = '600 10.5px system-ui, -apple-system, sans-serif';
+        ctx.fillStyle = pal.originFill; ctx.fill(); ctx.strokeStyle = pal.originStroke; ctx.lineWidth = 2; ctx.stroke();
+        ctx.fillStyle = pal.hudText; ctx.font = '600 10.5px system-ui, -apple-system, sans-serif';
         ctx.fillText('(0,0,0)', op[0] + 7, op[1] + 12);
       }
 
       // 6. Hover target crosshair ring
       if (st.hoverHit) {
-        const col = SM.ARM_COLORS[st.hoverHit.side];
+        const col = pal.arm[st.hoverHit.side];
         ctx.beginPath(); ctx.arc(st.hoverHit.x, st.hoverHit.y, 7, 0, Math.PI * 2);
-        ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.strokeStyle = pal.hoverRing; ctx.lineWidth = 2; ctx.stroke();
         ctx.beginPath(); ctx.arc(st.hoverHit.x, st.hoverHit.y, 4, 0, Math.PI * 2);
         ctx.fillStyle = col; ctx.fill();
       }
@@ -641,7 +671,7 @@
       // 7. Compact Ego IMU 3D Attitude Inset (when IMU exists)
       if (d?.imu?.hasOrientation && w >= 260 && h >= 180) {
         const sz = Math.min(112, Math.floor(h * 0.34));
-        drawImuInset(ctx, d, curIdx, w - sz - 12, 10, sz, app.lang() !== 'en');
+        drawImuInset(ctx, d, curIdx, w - sz - 12, 10, sz, app.lang() !== 'en', pal);
       }
 
       updateTelemetry(d, curIdx, fi);
@@ -721,7 +751,8 @@
     return {
       root: wrapper,
       setVisible(v) { st.active = !!v; if (v) schedule(); },
-      refresh() { st.boundsCacheKey = ''; st.viewReady = false; syncUi(); schedule(); },
+      refresh() { st.palette = readStagePalette(); st.boundsCacheKey = ''; st.viewReady = false; syncUi(); schedule(); },
+      refreshTheme() { st.palette = readStagePalette(); schedule(); },
       onFrame(f) {
         const d = getData();
         if (!d || !d.timeSec?.length) { st.curIdx = -1; schedule(); return; }

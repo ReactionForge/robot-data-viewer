@@ -742,12 +742,92 @@
       obs.observe(stage.root);
     }
 
-    app.on('data', render); app.on('view', render); app.on('locale', render);
+    app.on('data', render); app.on('view', render); app.on('locale', render); app.on('theme', () => stage?.refreshTheme?.());
     app.on('release', () => { expanded = false; clear(); });
     app.clock.subscribe(f => stage?.onFrame(f));
   }
 
-  /* ── 4. Parallel Batch QA & IndexedDB Annotation Store ─────────────────── */
+  /* ── 4. Parallel Batch QA, Session Store & IndexedDB Annotation Store ──── */
+  async function walkDirHandle(dirHandle, prefix = '') {
+    const out = [];
+    for await (const [name, handle] of dirHandle.entries()) {
+      const p = prefix ? prefix + '/' + name : name;
+      if (handle.kind === 'file') out.push({ name: p, blob: await handle.getFile() });
+      else if (handle.kind === 'directory') out.push(...(await walkDirHandle(handle, p)));
+    }
+    return out;
+  }
+  function createSessionStore() {
+    const KEY = 'rdv.recentSessions', MAX_BLOB_BYTES = 512 * 1024 * 1024;
+    let conn = null, persistent = null;
+    const open = () => conn || (conn = new Promise(res => {
+      let req;
+      try { req = indexedDB.open('robot-data-viewer-sessions', 1); } catch { persistent = false; res(null); return; }
+      let done = false;
+      const tm = setTimeout(() => fin(null), 1500), fin = db => { if (done) { db?.close(); return; } done = true; clearTimeout(tm); persistent = !!db; res(db); };
+      req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('sessions')) req.result.createObjectStore('sessions', { keyPath: 'id' }); };
+      req.onerror = req.onblocked = () => fin(null);
+      req.onsuccess = () => { const db = req.result; db.onversionchange = () => { db.close(); conn = null; }; fin(db); };
+    }));
+    const tx = async (mode, fn) => {
+      const db = await open(); if (!db) return null;
+      return new Promise((res, rej) => {
+        const t = db.transaction('sessions', mode), r = fn(t.objectStore('sessions'));
+        t.oncomplete = () => res(r ? r.result : true);
+        t.onabort = t.onerror = () => rej(t.error);
+      });
+    };
+    const readRecent = () => { const a = C.storeJson(KEY, []); return Array.isArray(a) ? a : []; };
+    const writeRecent = list => C.storeSaveJson(KEY, list.slice(0, 6));
+    const pushRecent = rec => {
+      const item = { id: rec.id, title: rec.title, source: rec.source, kind: rec.kind, grade: rec.qa?.grade || '', savedAt: rec.savedAt || Date.now() };
+      writeRecent([item, ...readRecent().filter(x => x.id !== item.id && x.source !== item.source)]);
+    };
+    addEventListener('pagehide', e => { if (!e.persisted) conn?.then(db => db?.close()); });
+    return {
+      async isPersistent() { if (persistent === null) await open(); return !!persistent; },
+      async list() {
+        try {
+          const rows = await tx('readonly', s => s.getAll());
+          return Array.isArray(rows) ? rows.sort((a, b) => (a.savedAt || 0) - (b.savedAt || 0)) : [];
+        } catch { return []; }
+      },
+      async save(rec) {
+        pushRecent(rec);
+        try {
+          const payload = { id: rec.id, kind: rec.kind, source: rec.source, title: rec.title, time: rec.time || 0, view: rec.view || null, active: !!rec.active, qa: rec.qa || null, savedAt: rec.savedAt || Date.now() };
+          if (rec.handle) payload.handle = rec.handle;
+          else if (rec.file && rec.file.size <= MAX_BLOB_BYTES) payload.file = rec.file;
+          else if (Array.isArray(rec.entries)) {
+            let bytes = 0;
+            for (const e of rec.entries) bytes += e.blob?.size || 0;
+            if (bytes > 0 && bytes <= MAX_BLOB_BYTES) payload.entries = rec.entries.map(e => ({ name: e.name, blob: e.blob }));
+            else return false;
+          } else return false;
+          await tx('readwrite', s => s.put(payload));
+          return true;
+        } catch { return false; }
+      },
+      async patch(id, fields) {
+        if (!id) return;
+        try {
+          const db = await open(); if (!db) return;
+          await new Promise((res, rej) => {
+            const t = db.transaction('sessions', 'readwrite'), st = t.objectStore('sessions'), get = st.get(id);
+            get.onsuccess = () => { if (get.result) st.put({ ...get.result, ...fields }); };
+            t.oncomplete = () => res(true); t.onabort = t.onerror = () => rej(t.error);
+          });
+        } catch {}
+      },
+      async remove(id) {
+        if (!id) return;
+        writeRecent(readRecent().filter(x => x.id !== id));
+        try { await tx('readwrite', s => s.delete(id)); } catch {}
+      },
+      recent: readRecent,
+      clearRecent() { writeRecent([]); }
+    };
+  }
   function createAnnotationStore() {
     const loc = { get: ep => C.storeJson('rdv.qa.mark.' + M.annotationKey(ep), {}), set: (ep, r) => C.storeSaveJson('rdv.qa.mark.' + M.annotationKey(ep), r) };
     let conn = null;
@@ -862,5 +942,5 @@
     return { scanFolder: (es, nm, ex) => { const g = groupFolder(es); if (!ex && g.length < 2) return false; if (!g.length) { show(); app.toast(t('qaBatchMissing'), true); return true; } runBatch(g.map(x => { const s = x.prefix.split('/').at(-1) || nm; return { source: s, title: s, identity: s, batchPath: x.prefix || nm, batchFiles: x.files, manifest: x.manifest, fps: 30, lazy: true }; }), nm); return true; } };
   }
 
-  global.NeotePanels = { sampleIndices, packPlotData, buildTactileLut, tactileKernel, createAnnotationStore, groupFolder, installPlots, installTactile, installSpatial, installBatch };
+  global.NeotePanels = { sampleIndices, packPlotData, buildTactileLut, tactileKernel, walkDirHandle, createSessionStore, createAnnotationStore, groupFolder, installPlots, installTactile, installSpatial, installBatch };
 })(globalThis);

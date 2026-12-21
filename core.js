@@ -693,7 +693,14 @@
     qaBatchEpisode: ['会话', 'Episode'], qaBatchNote: ['备注', 'Note'], qaBatchEmpty: ['选择目录或批量 TAR，点击行打开。', 'Pick folder or TARs; click row to open.'],
     qaBatchNoMatches: ['无匹配会话。', 'No matches.'], qaBatchRate: ['{name} · 合格率 {rate} · {pass}/{total}', '{name} · Pass {rate} · {pass}/{total}'],
     qaBatchIssues: ['主要异常', 'Top issues'], qaBatchScanning: ['并行扫描 {done}/{total}', 'Scanning {done}/{total}'], qaBatchStopped: ['已停止。', 'Stopped.'],
-    qaBatchMissing: ['未找到帧清单。', 'No manifests found.'], qaBatchOpenEpisode: ['打开 {name}', 'Open {name}']
+    qaBatchMissing: ['未找到帧清单。', 'No manifests found.'], qaBatchOpenEpisode: ['打开 {name}', 'Open {name}'],
+    sessionRestoreTitle: ['上次会话', 'Previous session'],
+    sessionRestoreBtn: ['恢复上次会话', 'Restore session'],
+    sessionClickRestore: ['点击恢复授权', 'Click to restore'],
+    sessionRestoreDenied: ['未授予文件读取权限，无法恢复该会话。', 'Read permission was denied; could not restore session.'],
+    sessionRestored: ['已恢复上次导入的 {n} 个会话。', 'Restored {n} previously imported session(s).'],
+    sessionFileOriginNote: ['当前通过 file:// 直接打开，浏览器安全策略会阻止刷新后自动读取本地文件；可重新选择，或运行 npm start 通过本地服务打开以在刷新后自动保留会话。', 'Opened via file:// — browser security blocks re-reading local files after reload. Re-open below, or run npm start for automatic session persistence.'],
+    sessionClearRecent: ['清除记录', 'Clear']
   };
 
   /* ── Zero-Dependency MP4 / fMP4 Sample Indexer & WebCodecs Frame Engine ── */

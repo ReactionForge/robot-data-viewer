@@ -34,7 +34,46 @@
     step: { inFlight: false, pendingIdx: -1 },
     tr: { en: null, act: '', cur: '', frame: '', title: '', ratio: -1, focus: '' }
   };
-  const clock = M.clock(), listeners = new Map(), downloads = new Map(), numFmts = new Map(), annStore = P.createAnnotationStore();
+  const clock = M.clock(), listeners = new Map(), downloads = new Map(), numFmts = new Map(), annStore = P.createAnnotationStore(), sessionStore = P.createSessionStore();
+  let persistSaveTm = 0, sessionStoreReady = null;
+  const slimQa = qa => qa ? { grade: qa.grade, frames: qa.frames, duration: qa.duration, fps: qa.fps, cameraCount: qa.cameraCount } : null;
+  const schedulePersistState = () => {
+    clearTimeout(persistSaveTm);
+    persistSaveTm = setTimeout(() => {
+      for (const ep of S.sessions) if (ep.persistId) sessionStore.patch(ep.persistId, { time: ep === S.session ? S.time : (ep.time || 0), view: ep === S.session ? S.view : (ep.savedView || null), active: ep === S.session, qa: slimQa(ep.qa), title: ep.title });
+    }, 350);
+  };
+  const renderRecentWelcome = () => {
+    const box = $('recentSessions');
+    if (S.session) { box.hidden = true; return; }
+    const pending = S.sessions.filter(x => x.needsPermission && x.persistHandle);
+    if (pending.length) {
+      box.replaceChildren(
+        el('div', { class: 'recent-sessions-copy' },
+          el('strong', { text: t('sessionRestoreTitle') }),
+          el('div', { class: 'recent-sessions-list' }, ...pending.slice(0, 4).map(ep => el('span', { class: 'recent-sessions-pill', text: ep.title })))
+        ),
+        el('div', { class: 'recent-sessions-actions' },
+          el('button', { type: 'button', class: 'btn primary', text: t('sessionRestoreBtn'), on: { click: () => openEpisode(pending.find(x => x.wasActive) || pending[0]) } })
+        )
+      );
+      box.hidden = false;
+      return;
+    }
+    const recent = sessionStoreReady === false ? sessionStore.recent() : [];
+    if (!recent.length) { box.hidden = true; return; }
+    box.replaceChildren(
+      el('div', { class: 'recent-sessions-copy' },
+        el('strong', { text: t('sessionRestoreTitle') }),
+        el('div', { class: 'recent-sessions-list' }, ...recent.slice(0, 4).map(r => el('span', { class: 'recent-sessions-pill', text: r.title || r.source }))),
+        el('small', { text: t('sessionFileOriginNote') })
+      ),
+      el('div', { class: 'recent-sessions-actions' },
+        el('button', { type: 'button', class: 'btn quiet', text: t('sessionClearRecent'), on: { click: () => { sessionStore.clearRecent(); renderRecentWelcome(); } } })
+      )
+    );
+    box.hidden = false;
+  };
   const on = (ev, fn) => { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); return () => listeners.get(ev)?.delete(fn); };
   const emit = (ev, v) => { for (const fn of listeners.get(ev) || []) fn(v); };
   const t = (k, v = {}) => (window.ViewerStrings[k]?.[prefs.lang === 'en' ? 1 : 0] || k).replace(/\{(\w+)\}/g, (m, x) => v[x] ?? m);
@@ -187,16 +226,31 @@
     emit('release'); publishClock(true);
   }
   const registerEpisode = ep => S.sessions.find(x => x === ep || (x.batchPath && x.batchPath === ep.batchPath && x.qa?.key === ep.qa?.key && x.manifest?.size === ep.manifest?.size)) || (S.sessions.push(ep), ep);
+  async function loadFromHandle(handle, kind, source) {
+    if (kind === 'file-handle') {
+      const f = await handle.getFile();
+      return window.TarReader.readTar(f, p => loadProgress(source, p * 0.85));
+    }
+    return P.walkDirHandle(handle, handle.name || source);
+  }
   async function openEpisode(req) {
     if (!req || S.busy) return;
     const ep = req.batchFiles ? registerEpisode(req) : req;
     if (!ep.lazy) { selectSession(ep); return; }
     S.busy = true; pause(); $('loading').hidden = false; loadProgress(ep.source, null);
     try {
-      const rec = await readRecording(ep.batchFiles, ep.source, { scan: false });
-      Object.assign(ep, rec, { lazy: false, qa: ep.qa, qaError: ep.qaError, annotation: ep.annotation, identity: ep.identity, time: ep.time ?? 0, loop: ep.loop ?? rec.loop, filter: ep.filter ?? rec.filter, custom: ep.custom ?? rec.custom, columns: ep.columns ?? rec.columns, split: ep.split ?? rec.split, chartMode: ep.chartMode ?? rec.chartMode, track: ep.track ?? rec.track });
-      if (!S.session && S.view === 'cameras') S.view = 'linked';
+      let entries = ep.batchFiles;
+      if (ep.needsPermission && ep.persistHandle) {
+        const perm = await ep.persistHandle.requestPermission({ mode: 'read' });
+        if (perm !== 'granted') { toast(t('sessionRestoreDenied'), true); return; }
+        entries = await loadFromHandle(ep.persistHandle, ep.persistKind, ep.source);
+      }
+      const rec = await readRecording(entries, ep.source, { scan: !ep.batchFiles });
+      Object.assign(ep, rec, { lazy: false, needsPermission: false, qa: rec.qa || ep.qa, qaError: rec.qaError || ep.qaError, annotation: ep.annotation, identity: rec.identity || ep.identity, time: ep.time ?? 0, loop: ep.loop ?? rec.loop, filter: ep.filter ?? rec.filter, custom: ep.custom ?? rec.custom, columns: ep.columns ?? rec.columns, split: ep.split ?? rec.split, chartMode: ep.chartMode ?? rec.chartMode, track: ep.track ?? rec.track });
+      if (ep.savedView) S.view = ep.savedView;
+      else if (!S.session && S.view === 'cameras') S.view = 'linked';
       selectSession(ep);
+      schedulePersistState();
     } catch (e) { toast(t('importFailed', { name: ep.source, reason: e.message }), true); renderSidebar(); }
     finally { S.busy = false; $('loading').hidden = true; }
   }
@@ -209,12 +263,68 @@
         loadProgress(it.name, it.file ? 0 : null);
         try {
           const es = it.file ? await window.TarReader.readTar(it.file, p => loadProgress(it.name, p * 0.85)) : it.entries;
-          loadProgress(it.name, 0.88); newest = await readRecording(es, it.name); S.sessions.push(newest); ok++;
+          loadProgress(it.name, 0.88);
+          newest = await readRecording(es, it.name);
+          newest.persistId = it.persistId || ('s-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7));
+          if (it.handle) { newest.persistHandle = it.handle; newest.persistKind = it.persistKind || (it.file ? 'file-handle' : 'dir-handle'); }
+          S.sessions.push(newest); ok++;
+          sessionStore.save({
+            id: newest.persistId,
+            kind: newest.persistKind || (it.file ? 'tar-blob' : 'entries-blob'),
+            source: newest.source, title: newest.title, time: 0, view: S.view, active: true,
+            qa: slimQa(newest.qa), savedAt: Date.now(),
+            handle: it.handle || null, file: it.handle ? null : (it.file || null), entries: it.handle ? null : (it.file ? null : it.entries)
+          });
         } catch (e) { errs.push(t('importFailed', { name: it.name, reason: e.message || String(e) })); }
       }
-      if (newest) { $('searchInput').value = ''; selectSession(newest, true); }
+      if (newest) { $('searchInput').value = ''; selectSession(newest, true); schedulePersistState(); }
       errs.length ? toast(errs.join('\n'), true) : ok && toast(t('importDone', { n: ok }));
     } finally { S.busy = false; $('main').inert = false; $('loading').hidden = true; }
+  }
+  async function restoreSessions() {
+    sessionStoreReady = await sessionStore.isPersistent();
+    const records = sessionStoreReady ? await sessionStore.list() : [];
+    if (!records.length) { renderRecentWelcome(); return; }
+    let restoredAuto = 0, activeEp = null;
+    for (const rec of records) {
+      try {
+        if (rec.handle) {
+          let perm = 'prompt';
+          try { perm = await rec.handle.queryPermission({ mode: 'read' }); } catch {}
+          if (perm === 'granted') {
+            const es = await loadFromHandle(rec.handle, rec.kind, rec.source);
+            const ep = await readRecording(es, rec.source);
+            ep.persistId = rec.id; ep.persistHandle = rec.handle; ep.persistKind = rec.kind;
+            ep.time = rec.time || 0; ep.savedView = rec.view || null;
+            S.sessions.push(ep); restoredAuto++;
+            if (rec.active || !activeEp) activeEp = ep;
+          } else {
+            S.sessions.push({
+              source: rec.source, title: rec.title || rec.source, qa: rec.qa || null, lazy: true, needsPermission: true,
+              persistId: rec.id, persistHandle: rec.handle, persistKind: rec.kind, time: rec.time || 0, savedView: rec.view || null,
+              wasActive: !!rec.active, channels: [], signals: [], loop: { a: null, b: null, enabled: false },
+              filter: 'all', custom: new Set(), columns: 0, split: false, chartMode: 'timing', track: { timing: 0, signal: 0 }
+            });
+          }
+        } else if (rec.file || rec.entries) {
+          const es = rec.file ? await window.TarReader.readTar(rec.file) : rec.entries;
+          const ep = await readRecording(es, rec.source);
+          ep.persistId = rec.id; ep.time = rec.time || 0; ep.savedView = rec.view || null;
+          S.sessions.push(ep); restoredAuto++;
+          if (rec.active || !activeEp) activeEp = ep;
+        }
+      } catch {
+        sessionStore.remove(rec.id);
+      }
+    }
+    renderSidebar();
+    if (activeEp) {
+      if (activeEp.savedView) S.view = activeEp.savedView;
+      selectSession(activeEp, false);
+      toast(t('sessionRestored', { n: restoredAuto }));
+    } else {
+      renderRecentWelcome();
+    }
   }
   const importTar = files => { const l = [...files].filter(f => /\.tar$/i.test(f.name) || f.type === 'application/x-tar').map(f => ({ name: f.name, file: f })); l.length ? importRecordings(l) : files.length && toast(t('wrongType'), true); };
 
@@ -225,7 +335,7 @@
     S.session = s; S.autoStart = initPlay; S.time = s?.time || 0; S.duration = 0; S.tiles = []; S.hudIdx = S.inspIdx = S.tlHover = -2;
     S.tr.en = null; S.tr.ratio = -1; S.tr.cur = S.tr.frame = S.tr.title = S.tr.focus = '';
     $('cameraGrid').replaceChildren(); $('welcome').hidden = !!s; $('session').hidden = $('player').hidden = !s;
-    updateCustomPanel(false); renderSidebar();
+    updateCustomPanel(false); renderSidebar(); renderRecentWelcome();
     if (!s) { $('frameInspector').hidden = true; $('qaInspectorBtn').setAttribute('aria-expanded', 'false'); drawTimeline(); emit('closed'); return; }
     $('sessionSource').textContent = s.source; $('episodeTitle').textContent = s.title;
     const epId = s.info?.session_id || s.meta?.episode_id || '';
@@ -237,6 +347,7 @@
     updateDuration(); setView(!s.channels.length ? 'spatial' : initPlay ? (s.manifest ? 'linked' : 'cameras') : S.view);
     renderChecks(); renderCards(); seek(S.time); activateManifest(s); attachFrameEngine(s);
     if (initPlay && S.duration) { S.autoStart = false; play(); }
+    schedulePersistState();
   }
 
   /* ── Sidebar & 3588 QA Strip ───────────────────────────────────────────── */
@@ -251,7 +362,7 @@
       if (s.qaError) lbls.push(t('qaManifestError')); if (s.annotation?.mark) lbls.unshift(t(markLabel(s.annotation.mark)));
       list.append(el('button', { class: 'recording', title: s.source, attrs: s === S.session ? { 'aria-current': 'true' } : null, on: { click: () => { openEpisode(s); if (matchMedia('(max-width:760px)').matches) setSidebar(false); } } },
         el('span', { class: 'recording-icon', html: icon('archive') }),
-        el('span', { class: 'recording-copy' }, el('strong', { text: s.title }), el('small', { text: s.source }), lbls.length ? el('small', { class: 'recording-issues', text: lbls.join(' · '), title: lbls.join(' · ') }) : null), cnt));
+        el('span', { class: 'recording-copy' }, el('strong', { text: s.title }), el('small', { text: s.source }), s.needsPermission ? el('small', { class: 'recording-restore', text: t('sessionClickRestore') }) : (lbls.length ? el('small', { class: 'recording-issues', text: lbls.join(' · '), title: lbls.join(' · ') }) : null)), cnt));
     }
     if (!list.children.length) list.append(el('p', { class: 'sidebar-empty', text: t(S.sessions.length ? 'noMatches' : 'noSessions') }));
   }
@@ -1340,6 +1451,7 @@
       else syncMedia(true);
     }
     emit('view', view);
+    schedulePersistState();
   }
   const renderChecks = () => $('channelChecks').replaceChildren(...S.session.channels.map(c => el('label', {}, el('input', { type: 'checkbox', value: c.key, checked: S.session.custom.has(c.key) }), label(c))));
   const updateCustomPanel = o => { $('customPanel').hidden = !o; $('customChip').setAttribute('aria-expanded', String(o)); if (o && S.session) { $('columnSelect').value = S.session.columns; renderChecks(); } };
@@ -1353,7 +1465,7 @@
     $$('[data-placeholder]').forEach(n => { n.placeholder = t(n.dataset.placeholder); });
     $('langBtn').textContent = prefs.lang === 'zh' ? 'EN' : '中文';
     S.tr.en = null; S.tr.act = S.tr.frame = S.tr.title = S.tr.cur = S.tr.focus = ''; S.inspPool = null;
-    renderSidebar(); renderTransport();
+    renderSidebar(); renderTransport(); renderRecentWelcome();
     if (S.session) { renderChecks(); renderCards(); renderQa(); if (S.view === 'analysis') renderAnalysis(); updateInspector({ ...clock.current, exact: true }); }
     emit('locale');
   }
@@ -1390,10 +1502,33 @@
   const toggleInspector = () => { if (!S.session) return; $('frameInspector').hidden = !$('frameInspector').hidden; $('qaInspectorBtn').setAttribute('aria-expanded', String(!$('frameInspector').hidden)); S.inspIdx = -2; updateInspector(clock.current); };
   const fillThr = (v = S.thresholds) => $$('input', $('qaThresholdForm')).forEach(i => { i.value = v[i.name]; });
   const pickFolder = (e, isB) => { const fs = [...e.target.files]; if (fs.length) { const es = fs.map(f => ({ name: f.webkitRelativePath || f.name, blob: f })), nm = es[0].name.split('/')[0]; if (!batch.scanFolder(es, nm, isB)) importRecordings([{ name: nm, entries: es }]); } e.target.value = ''; };
+  async function openTarPicker() {
+    if (typeof window.showOpenFilePicker === 'function' && sessionStoreReady === true) {
+      try {
+        const hs = await window.showOpenFilePicker({ multiple: true, types: [{ description: 'TAR Archives', accept: { 'application/x-tar': ['.tar'] } }] });
+        const items = [];
+        for (const h of hs) { const f = await h.getFile(); if (/\.tar$/i.test(f.name) || f.type === 'application/x-tar') items.push({ name: f.name, file: f, handle: h, persistKind: 'file-handle' }); }
+        if (items.length) importRecordings(items); else if (hs.length) toast(t('wrongType'), true);
+        return;
+      } catch (e) { if (e?.name === 'AbortError') return; }
+    }
+    $('tarInput').click();
+  }
+  async function openFolderPicker() {
+    if (typeof window.showDirectoryPicker === 'function' && sessionStoreReady === true) {
+      try {
+        const dh = await window.showDirectoryPicker({ mode: 'read' });
+        const es = await P.walkDirHandle(dh, dh.name);
+        if (es.length && !batch.scanFolder(es, dh.name, false)) importRecordings([{ name: dh.name, entries: es, handle: dh, persistKind: 'dir-handle' }]);
+        return;
+      } catch (e) { if (e?.name === 'AbortError') return; }
+    }
+    $('folderInput').click();
+  }
 
   const clicks = {
-    openTarBtn: () => $('tarInput').click(), welcomeTarBtn: () => $('tarInput').click(),
-    openFolderBtn: () => $('folderInput').click(), welcomeFolderBtn: () => $('folderInput').click(),
+    openTarBtn: openTarPicker, welcomeTarBtn: openTarPicker,
+    openFolderBtn: openFolderPicker, welcomeFolderBtn: openFolderPicker,
     collapseBtn: () => setSidebar($('app').classList.contains('sidebar-closed')),
     langBtn: () => { prefs.lang = prefs.lang === 'zh' ? 'en' : 'zh'; C.storeSet('rdv.lang', prefs.lang); localize(); },
     themeBtn: () => { prefs.theme = prefs.theme === 'light' ? 'dark' : 'light'; C.storeSet('rdv.theme', prefs.theme); updateTheme(); if (S.view === 'analysis') renderLegacyTracks(); },
@@ -1415,7 +1550,7 @@
     qaInspectorBtn: toggleInspector, qaInspectorClose: toggleInspector,
     qaThresholdBtn: () => { fillThr(); $('qaThresholdDialog').showModal(); }, qaThresholdClose: () => $('qaThresholdDialog').close(), qaResetBtn: () => fillThr(M.defaults),
     focusClose: closeFocus, helpBtn: () => $('helpDialog').showModal(), helpClose: () => $('helpDialog').close(),
-    removeSessionBtn: () => { const i = S.sessions.indexOf(S.session); if (i < 0) return; S.sessions.splice(i, 1); const nx = S.sessions[i] || S.sessions[i - 1]; if (!nx || nx.lazy) selectSession(null); if (nx) openEpisode(nx); },
+    removeSessionBtn: () => { const i = S.sessions.indexOf(S.session); if (i < 0) return; const [rem] = S.sessions.splice(i, 1); if (rem?.persistId) sessionStore.remove(rem.persistId); const nx = S.sessions[i] || S.sessions[i - 1]; if (!nx || nx.lazy) selectSession(null); if (nx) openEpisode(nx); schedulePersistState(); },
     qaCopyBtn: async () => {
       const f = clock.current, raw = clock.raw(); if (!raw) return;
       const rep = (S.session?.title || '') + ' · #' + f.data.frameIndex[f.index] + ' · ' + timeText(M.mediaTime(f.data, f.index), 3) + '\n' + (reasonText(f.data.frameAnomalyBitmask[f.index]) || '—') + '\n\n' + JSON.stringify(raw, null, 2);
@@ -1547,7 +1682,31 @@
   addEventListener('dragenter', e => { if (hasFiles(e)) { e.preventDefault(); if (!S.busy) { S.dragDepth++; $('dropOverlay').hidden = false; } } });
   addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
   addEventListener('dragleave', e => { if (hasFiles(e)) { S.dragDepth = Math.max(0, S.dragDepth - 1); if (!S.dragDepth) $('dropOverlay').hidden = true; } });
-  addEventListener('drop', e => { if (hasFiles(e)) { e.preventDefault(); S.dragDepth = 0; $('dropOverlay').hidden = true; if (!S.busy) importTar(e.dataTransfer.files); } });
+  addEventListener('drop', async e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); S.dragDepth = 0; $('dropOverlay').hidden = true;
+    if (S.busy) return;
+    const droppedFiles = [...(e.dataTransfer.files || [])];
+    const rawItems = [...(e.dataTransfer.items || [])];
+    if (rawItems.length && typeof rawItems[0].getAsFileSystemHandle === 'function' && sessionStoreReady === true) {
+      const handlePromises = rawItems.map(it => { try { return it.getAsFileSystemHandle().catch(() => null); } catch { return Promise.resolve(null); } });
+      try {
+        const handles = (await Promise.all(handlePromises)).filter(Boolean);
+        const recItems = [];
+        for (const h of handles) {
+          if (h.kind === 'directory') {
+            const es = await P.walkDirHandle(h, h.name);
+            if (es.length && !batch.scanFolder(es, h.name, false)) recItems.push({ name: h.name, entries: es, handle: h, persistKind: 'dir-handle' });
+          } else if (h.kind === 'file') {
+            const f = await h.getFile();
+            if (/\.tar$/i.test(f.name) || f.type === 'application/x-tar') recItems.push({ name: f.name, file: f, handle: h, persistKind: 'file-handle' });
+          }
+        }
+        if (recItems.length) { importRecordings(recItems); return; }
+      } catch {}
+    }
+    importTar(droppedFiles);
+  });
 
   const narrow = matchMedia('(max-width:760px)'); narrow.addEventListener('change', e => setSidebar(!e.matches));
   const ro = new ResizeObserver(() => {
@@ -1555,8 +1714,11 @@
     S.roRaf = requestAnimationFrame(() => { S.roRaf = 0; S.tlRect = null; updateGrid(); updateFocusSize(); drawTimeline(); });
   });
   ro.observe($('mainScroll')); ro.observe(stage); ro.observe(tlCv);
-  addEventListener('pagehide', e => { if (!e.persisted) { S.rescanTask?.abort(); if (S.session) { closeFocus(); releaseSession(S.session); } } });
+  addEventListener('pagehide', e => {
+    if (S.session?.persistId) sessionStore.patch(S.session.persistId, { time: S.time, view: S.view, active: true, qa: slimQa(S.session.qa), title: S.session.title });
+    if (!e.persisted) { S.rescanTask?.abort(); if (S.session) { closeFocus(); releaseSession(S.session); } }
+  });
 
   setSidebar(!narrow.matches); $('layoutSelect').value = prefs.layout; $('syncMode').value = prefs.sync;
-  setPressed($('qaOsdBtn'), prefs.osd); applyBoost(); updateTheme(); localize();
+  setPressed($('qaOsdBtn'), prefs.osd); applyBoost(); updateTheme(); localize(); restoreSessions();
 })();
