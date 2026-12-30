@@ -139,6 +139,11 @@
                   <button id="tactileBaseBtn" class="btn" data-i18n="qaTactileBase" disabled hidden></button>
                   <label id="tactileGainWrap" hidden><span data-i18n="qaTactileGain"></span> <input id="tactileGain" type="range" min="1" max="8" value="3" step="0.25" disabled><output id="tactileGainValue">3×</output></label>
                   <span id="tactileBaseStatus" class="qa-muted"></span>
+                  <span class="tactile-sep" aria-hidden="true">|</span>
+                  <select id="tactileForcePreset" data-title="qaForcePreset"><option value="best4">best4 (30N)</option><option value="best20">best20 (side14)</option></select>
+                  <button id="tactileForceBtn" class="btn" data-i18n="qaForceInfer"></button>
+                  <button id="tactileForceExportBtn" class="btn" data-i18n="qaForceExport" hidden></button>
+                  <span id="tactileForceStatus" class="qa-muted"></span>
                 </div>
                 <div id="customPanel" class="custom-panel" hidden>
                   <div class="custom-actions">
@@ -221,6 +226,7 @@
           <section><h3 data-i18n="qaSyncDetails"></h3><dl id="inspectSync"></dl><details><summary data-i18n="qaClockDetails"></summary><dl id="inspectClock"></dl></details></section>
           <section><h3 data-i18n="qaCameraDetails"></h3><table class="inspect-cameras"><thead><tr><th data-i18n="qaTrackCam"></th><th data-i18n="qaCamSeqCol"></th><th data-i18n="qaCamOffCol"></th><th data-i18n="qaStatus"></th></tr></thead><tbody id="inspectCameraRows"></tbody></table></section>
           <section><h3 data-i18n="qaSensorDetails"></h3><div id="inspectSensors" class="inspect-sensors"></div></section>
+          <section id="inspectForceSection" hidden><h3 data-i18n="qaForceDetails"></h3><div id="inspectForce" class="inspect-sensors"></div></section>
           <section><h3 data-i18n="qaPose"></h3><dl id="inspectPoses"></dl></section>
           <details id="inspectRawDetails"><summary>Raw JSON</summary><pre id="inspectRaw"></pre></details>
         </div>

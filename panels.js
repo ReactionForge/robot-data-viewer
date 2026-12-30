@@ -110,12 +110,13 @@
     const { t, setPressed, describe, label, timeText, number } = app;
     const COLORS = ['#3a8d70', '#4d82c7', '#c5784e', '#8d65b2', '#c08f32', '#2b91a0', '#c2658b', '#888c8b'];
     const GCOL = { left: '#287d61', right: '#356fc0' }, GMET = { angleDeg: 'qaPlotAngle', raw: 'qaPlotRaw', angleSpeed: 'qaPlotSpeed' };
-    const GUNIT = { angleDeg: '°', raw: '', angleSpeed: '°/s' }, LABELS = { offsets: 'qaPlotOffsets', sequence: 'qaPlotSequence', grippers: 'qaPlotGrippers', imu: 'qaPlotImu' };
+    const FMET = { fz: 'qaPlotFz', shear: 'qaPlotShear', fx: 'qaPlotFx', fy: 'qaPlotFy' };
+    const GUNIT = { angleDeg: '°', raw: '', angleSpeed: '°/s' }, LABELS = { offsets: 'qaPlotOffsets', sequence: 'qaPlotSequence', grippers: 'qaPlotGrippers', imu: 'qaPlotImu', force: 'qaPlotForce' };
     const root = el('div', { class: 'qa-plots' }), shell = $('mediaWorkspace'), videoPane = $('cameraView'), handle = $('linkedHandle');
     let ratio = clamp(Number(C.storeGet('rdv.linked.ratio', 75)) || 75, 25, 75);
     const selections = { linked: new Set(['offsets', 'grippers']), analysis: new Set(Object.keys(LABELS)) };
-    const hidden = { offsets: new Set(), sequence: new Set(), grippers: new Set(), imu: new Set() };
-    let viewport = null, active = [], legacy = null, grip = 'angleDeg', imuMode = 'accel', gripFull = false, env = true, hover = false, zoomMode = false;
+    const hidden = { offsets: new Set(), sequence: new Set(), grippers: new Set(), imu: new Set(), force: new Set() };
+    let viewport = null, active = [], legacy = null, grip = 'angleDeg', forceMetric = 'fz', imuMode = 'accel', gripFull = false, env = true, hover = false, zoomMode = false;
 
     let lastLinkedH = -1, lastVideoH = -1, layoutRaf = 0;
     function layout(force = false) {
@@ -162,6 +163,17 @@
           at(t(k), s, grip === 'raw' ? i => val(rd, i) : rd[grip], { color: GCOL[s], unit: GUNIT[grip] }),
           at(t(k) + ' gap/bad', s + 'Gap', i => (rd.flags[i] & (S.GAP | S.INVALID)) ? val(rd, i) : NaN, { points: true, color: '#d94e46' })
         ]);
+      }
+      if (kind === 'force') {
+        const chs = (app.session()?.channels || []).filter(c => c.group === 'tactile' && c.force);
+        return chs.map(c => {
+          const mk = M.cameraKey(d, c.key), vMap = mk ? d.camVideoFrameIdx?.[mk] : null;
+          const arr = c.force[forceMetric];
+          return at(label(c), c.key, i => {
+            const vf = vMap ? vMap[i] : i;
+            return vf >= 0 && vf < arr.length ? arr[vf] : NaN;
+          }, { unit: 'N', title: c.key + ' (' + c.force.preset + ')' });
+        });
       }
       if (imuMode === 'dt') return [
         at(t('qaPlotLeft'), 'leftDt', l.dtMs, { unit: 'ms' }), at(t('qaPlotRight'), 'rightDt', r.dtMs, { unit: 'ms' }), at('IMU', 'imuDt', d.imu.dtMs, { unit: 'ms' }),
@@ -263,9 +275,13 @@
         sel.value = grip; describe(sel, t('qaPlotGrippers')); head.append(sel);
       }
       if (kind === 'imu') for (const [m, l] of [['accel', 'qaPlotAccel'], ['gyro', 'qaPlotGyro'], ['dt', 'qaPlotDt']]) addB(l, () => { imuMode = m; render(); }, imuMode === m);
+      if (kind === 'force') {
+        const sel = el('select', { on: { change: e => { forceMetric = e.target.value; render(); } } }, ...Object.entries(FMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
+        sel.value = forceMetric; describe(sel, t('qaPlotForce')); head.append(sel);
+      }
       if (kind === 'sequence') head.firstChild.textContent += ' · ' + (data.activeCameraKeys || data.cameraKeys).map(k => k + ': Δ=' + (data.expectedSeqStep[k] ?? '—')).join(', ');
-      const chart = el('div', { class: 'qa-plot-surface' }), guide = kind === 'grippers' || kind === 'offsets';
-      card.append(head, guide ? el('p', { class: 'qa-plot-caption', text: t(kind === 'grippers' ? 'qaPlotGripperNote' : 'qaPlotOffsetNote') }) : null, chart);
+      const chart = el('div', { class: 'qa-plot-surface' }), guide = kind === 'grippers' || kind === 'offsets' || kind === 'force';
+      card.append(head, guide ? el('p', { class: 'qa-plot-caption', text: t(kind === 'grippers' ? 'qaPlotGripperNote' : kind === 'force' ? 'qaPlotForceNote' : 'qaPlotOffsetNote') }) : null, chart);
 
       let tracks = null;
       if (kind === 'grippers') {
@@ -283,7 +299,11 @@
       root.append(card);
 
       const lines = models(kind, data), axis = axisStyle(), thr = app.thresholds(), warnRef = app.session()?.qa?.effectiveWarnMs ?? thr.warnMs, safe = (v, fb) => Number.isFinite(v) ? v : fb;
-      const refs = kind === 'offsets' ? [-warnRef, warnRef] : kind === 'imu' ? (imuMode === 'dt' ? [thr.gripperMs, thr.imuMs] : [imuMode === 'accel' ? 1 : 0]) : [];
+      if (kind === 'force' && !lines.length) {
+        chart.append(el('p', { class: 'qa-plot-empty', text: t('qaForceEmpty') }));
+        return null;
+      }
+      const refs = kind === 'offsets' ? [-warnRef, warnRef] : kind === 'imu' ? (imuMode === 'dt' ? [thr.gripperMs, thr.imuMs] : [imuMode === 'accel' ? 1 : 0]) : kind === 'force' ? [0] : [];
       const y = { auto: true };
       if (kind === 'offsets') y.range = (_, lo, hi) => [Math.min(-warnRef * 1.1, safe(lo, 0)), Math.max(warnRef * 1.1, safe(hi, 0))];
       if (kind === 'grippers' && gripFull && grip === 'angleDeg') y.range = (_, lo, hi) => [0, Math.max(60, safe(hi, 60))];
@@ -311,7 +331,7 @@
         scales: { x: { time: false }, y },
         axes: [
           { ...axis, size: 36, gap: 6, ...(guide ? { label: t('qaPlotTimeAxis'), labelSize: 16 } : {}), values: (_, ts) => ts.map(v => number(v, 3) + (guide ? '' : ' s')) },
-          { ...axis, size: 48, ...(guide ? { label: t(kind === 'offsets' ? 'qaPlotOffsetAxis' : GMET[grip]), labelSize: 18 } : kind === 'imu' ? { label: t(imuMode === 'accel' ? 'qaPlotAccel' : imuMode === 'gyro' ? 'qaPlotGyro' : 'qaPlotDt'), labelSize: 18 } : {}) }
+          { ...axis, size: 48, ...(guide ? { label: t(kind === 'offsets' ? 'qaPlotOffsetAxis' : kind === 'force' ? FMET[forceMetric] : GMET[grip]), labelSize: 18 } : kind === 'imu' ? { label: t(imuMode === 'accel' ? 'qaPlotAccel' : imuMode === 'gyro' ? 'qaPlotGyro' : 'qaPlotDt'), labelSize: 18 } : {}) }
         ],
         series: [{}, ...lines.map((l, i) => ({ label: l.name, stroke: l.color || COLORS[i % COLORS.length], width: l.points ? 0 : l.thick ? 2.5 : 1.4, show: !hidden[kind].has(l.key), dash: l.dash, paths: l.points ? () => null : undefined, points: l.points ? { show: true, size: 7, fill: l.color, stroke: l.color } : { show: false } }))],
         hooks: { drawAxes: [inst => drawRefs(inst, refs)], ...(tracks ? { draw: [drawBtns] } : {}) }
@@ -341,7 +361,7 @@
         it.addEventListener('click', () => { const sh = hidden[kind].has(l.key); sh ? hidden[kind].delete(l.key) : hidden[kind].add(l.key); setPressed(it, sh); view.plot.setSeries(i + 1, { show: sh }); view.resetCursor(); moveCursors(app.clock.current); });
         leg.append(it);
       });
-      if (refs.length) {
+      if (refs.length && kind !== 'force') {
         const n = el('span', { class: 'qa-legend-item qa-legend-reference', dataset: { stroke: 'dashed' }, text: kind === 'offsets' ? '±' + warnRef + ' ms ' + t('qaWarnRef') : imuMode === 'dt' ? t('qaGripThreshold') + ' ' + thr.gripperMs + ' · ' + t('qaImuThreshold') + ' ' + thr.imuMs + ' ms' : imuMode === 'accel' ? '1.0 g ' + t('qaAccelRef') : '0 °/s ' + t('qaGyroRef') });
         n.style.setProperty('--series-color', '#a78351'); leg.append(n);
       }
@@ -406,7 +426,7 @@
       setPressed(hb, hover); setPressed(zb, zoomMode);
       bar.append(hb, zb, el('button', { type: 'button', class: 'btn', text: t('qaPlotReset'), on: { click: () => setZoom(null) } }), el('small', { text: t('qaPlotHelp') }));
       root.append(bar);
-      if (set.size) active = Object.keys(LABELS).filter(k => set.has(k)).map(k => makePlot(k, d));
+      if (set.size) active = Object.keys(LABELS).filter(k => set.has(k)).map(k => makePlot(k, d)).filter(Boolean);
       else root.append(el('p', { class: 'panel qa-plot-empty', text: t('qaPlotChoose') }));
       moveCursors(app.clock.current);
     }
@@ -429,7 +449,7 @@
       moveCursors(app.clock.current);
     }
 
-    app.on('view', render); app.on('data', () => { imuMode = app.session()?.qa?.imuEnabled === false ? 'dt' : 'accel'; render(); }); app.on('locale', render); app.on('theme', render);
+    app.on('view', render); app.on('data', () => { imuMode = app.session()?.qa?.imuEnabled === false ? 'dt' : 'accel'; if (app.session()?.channels?.some(c => c.force)) selections.linked.add('force'); render(); }); app.on('force', () => { selections.linked.add('force'); selections.analysis.add('force'); render(); }); app.on('locale', render); app.on('theme', render);
     app.on('release', () => { if (layoutRaf) { cancelAnimationFrame(layoutRaf); layoutRaf = 0; } lastLinkedH = lastVideoH = -1; viewport = null; Object.values(hidden).forEach(s => s.clear()); destroyManifest(); destroyLegacy(); root.remove(); });
     app.clock.subscribe(moveCursors);
     return { renderLegacy, destroyLegacy, layout };
@@ -663,8 +683,197 @@
     });
     $('tactileGain').value = gain; $('tactileGainValue').textContent = gain + '×';
     $('tactileGain').addEventListener('input', e => { gain = Number(e.target.value); save(); $('tactileGainValue').textContent = gain + '×'; views.forEach(v => draw(v, true, true)); });
-    app.on('tiles', resetViews); app.on('view', resetViews); app.on('locale', updateStatus);
-    app.on('release', () => { gen++; removeViews(); clearBases(); covers.forEach(r => { r.restore?.abort(); r.cover.remove(); }); covers.clear(); baseTime = baseFrame = 0; updateStatus(); });
+
+    /* ── Tactile Force Bridge Controls & Cache Hydration ─────────────────── */
+    const fPreset = $('tactileForcePreset'), fBtn = $('tactileForceBtn'), fExport = $('tactileForceExportBtn'), fStatus = $('tactileForceStatus');
+    const isHttp = typeof location !== 'undefined' && /^https?:$/i.test(location.protocol);
+    const apiBase = isHttp ? '' : 'http://127.0.0.1:4173';
+    let bridgeInfo = null, forceJob = null, forceJobId = '', forceProgressText = '';
+    const savedPreset = C.storeGet('rdv.tactile.preset', 'best4');
+    if (savedPreset === 'best4' || savedPreset === 'best20') fPreset.value = savedPreset;
+    fPreset.addEventListener('change', () => C.storeSet('rdv.tactile.preset', fPreset.value));
+
+    const updateForceUi = () => {
+      const s = app.session(), tac = s ? s.channels.filter(c => c.group === 'tactile') : [], loaded = tac.filter(c => c.force).length;
+      fExport.hidden = loaded === 0;
+      fBtn.textContent = app.t(forceJob ? 'qaForceStop' : 'qaForceInfer');
+      app.setPressed(fBtn, !!forceJob);
+      fPreset.disabled = !!forceJob;
+      if (forceJob) {
+        fBtn.disabled = false;
+        fStatus.style.cursor = '';
+        fStatus.textContent = forceProgressText;
+        fStatus.title = '';
+        return;
+      }
+      fBtn.disabled = !tac.length;
+      if (!bridgeInfo) {
+        fStatus.style.cursor = 'pointer';
+        fStatus.textContent = loaded ? app.t('qaForceCached', { n: loaded }) : '';
+        return;
+      }
+      if (bridgeInfo.ok) {
+        const dev = bridgeInfo.cuda ? (bridgeInfo.device_name || 'CUDA') : 'CPU';
+        fStatus.style.cursor = '';
+        fStatus.textContent = loaded ? app.t('qaForceCached', { n: loaded }) : app.t('qaForceReady', { dev });
+        fStatus.title = (bridgeInfo.python || '') + ' (' + dev + ')';
+      } else {
+        fStatus.style.cursor = 'pointer';
+        fStatus.textContent = loaded ? app.t('qaForceCached', { n: loaded }) : (bridgeInfo.offline ? app.t('qaForceOffline') : app.t('qaForceNoEnv'));
+        fStatus.title = bridgeInfo.error || app.t('qaForceOffline');
+      }
+    };
+
+    const probeBridge = async (refresh = false) => {
+      try {
+        const r = await fetch(apiBase + '/api/tactile-force/status' + (refresh ? '?refresh=1' : ''), { cache: 'no-store' });
+        bridgeInfo = r.ok ? await r.json() : { ok: false, offline: true, error: 'HTTP ' + r.status };
+      } catch {
+        bridgeInfo = { ok: false, offline: true, error: app.t('qaForceOffline') };
+      }
+      updateForceUi();
+      return bridgeInfo;
+    };
+    fStatus.addEventListener('click', () => { if (!forceJob && !bridgeInfo?.ok) probeBridge(true); });
+
+    const sessionForceKey = s => (s?.identity || s?.qa?.key || s?.source || 'session');
+    const hydrateCachedForces = async () => {
+      const s = app.session(); if (!s || !app.forceStore) { updateForceUi(); return; }
+      const tac = s.channels.filter(c => c.group === 'tactile' && !c.force);
+      let hit = 0;
+      const sk = sessionForceKey(s);
+      for (const ch of tac) {
+        try {
+          const rec = await app.forceStore.get(sk, ch.key);
+          if (app.session() !== s) return;
+          if (rec?.csv) {
+            const parsed = global.RecordingAnalysis.parseTactileForceCsv(rec.csv, ch.frames || 0, { preset: rec.preset, bgStart: rec.bgStart, zeroWarning: rec.zeroWarning, source: 'cache' });
+            if (parsed) { ch.force = parsed; hit++; }
+          }
+        } catch {}
+      }
+      if (hit > 0 && app.session() === s) app.emit('force');
+      updateForceUi();
+    };
+
+    const cancelForceJob = () => {
+      if (!forceJob) return;
+      forceJob.abort();
+      if (forceJobId) fetch(apiBase + '/api/tactile-force/cancel?jobId=' + encodeURIComponent(forceJobId), { method: 'POST' }).catch(() => {});
+    };
+
+    async function runForceInference() {
+      if (forceJob) { cancelForceJob(); return; }
+      const s = app.session(); if (!s) return;
+      if (!bridgeInfo?.ok) {
+        const info = await probeBridge(true);
+        if (!info?.ok) { app.toast(info?.error || app.t('qaForceNoEnv'), true); return; }
+      }
+      const tac = s.channels.filter(c => c.group === 'tactile' && (c.blob || c.segments?.length));
+      if (!tac.length) return;
+      const ac = new AbortController(); forceJob = ac; forceProgressText = '';
+      const preset = fPreset.value || 'best4', d = app.dataset(), sk = sessionForceKey(s);
+      let doneCh = 0;
+      updateForceUi();
+      try {
+        for (const ch of tac) {
+          if (ac.signal.aborted || app.session() !== s) break;
+          const nm = app.label(ch);
+          const mk = d ? M.cameraKey(d, ch.key) : null;
+          const bf = baseFrame != null && baseFrame >= 0 ? baseFrame : 0;
+          const bgStart = (d && mk && d.camVideoFrameIdx?.[mk] && bf < d.camVideoFrameIdx[mk].length && d.camVideoFrameIdx[mk][bf] >= 0) ? d.camVideoFrameIdx[mk][bf] : bf;
+          const tf = app.channelTransform ? app.channelTransform(ch.key) : { rotate: false, mirror: false };
+          forceJobId = 'tf-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+          const qs = new URLSearchParams({
+            preset, bgStart: String(bgStart), bgFrames: '20', zeroFrames: '10',
+            flip: tf.mirror ? '1' : '0', rotate: tf.rotate ? '180' : '0', jobId: forceJobId
+          });
+          forceProgressText = app.t('qaForceCalibrating', { name: nm });
+          updateForceUi();
+          const bodyBlob = ch.segments?.length ? new Blob(ch.segments, { type: 'video/mp4' }) : ch.blob;
+          const resp = await fetch(apiBase + '/api/tactile-force/run?' + qs.toString(), { method: 'POST', body: bodyBlob, signal: ac.signal });
+          if (!resp.ok) {
+            let msg = 'HTTP ' + resp.status;
+            try { const ej = await resp.json(); if (ej?.error) msg = ej.error; } catch {}
+            app.toast(app.t('qaForceFailed', { name: nm, reason: msg }), true);
+            continue;
+          }
+          const reader = resp.body.getReader(), dec = new TextDecoder();
+          let buf = '', gotResult = null;
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let nl;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+              const line = buf.slice(0, nl).trim();
+              buf = buf.slice(nl + 1);
+              if (!line) continue;
+              let ev; try { ev = JSON.parse(line); } catch { continue; }
+              if (ev.type === 'progress') {
+                forceProgressText = app.t('qaForceRunning', { name: nm, done: ev.done, total: ev.total || '?' });
+                fStatus.textContent = forceProgressText;
+              } else if (ev.type === 'result') {
+                gotResult = ev;
+              } else if (ev.type === 'error') {
+                app.toast(app.t('qaForceFailed', { name: nm, reason: ev.message || 'error' }), true);
+              }
+            }
+          }
+          if (gotResult?.csv && app.session() === s) {
+            const parsed = global.RecordingAnalysis.parseTactileForceCsv(gotResult.csv, ch.frames || gotResult.frames || 0, {
+              preset: gotResult.preset || preset, bgStart: gotResult.bg_start ?? bgStart, zeroWarning: !!gotResult.zero_warning, source: 'infer'
+            });
+            if (parsed) {
+              ch.force = parsed; doneCh++;
+              app.forceStore?.set(sk, ch.key, { csv: gotResult.csv, preset: parsed.preset, bgStart: parsed.bgStart, zeroWarning: parsed.zeroWarning, updatedAt: Date.now() }).catch(() => {});
+              app.emit('force', ch);
+              if (gotResult.zero_warning) app.toast(app.t('qaForceZeroWarn', { name: nm }), true);
+            }
+          }
+        }
+        if (ac.signal.aborted) app.toast(app.t('qaForceStopped'));
+        else if (doneCh > 0) app.toast(app.t('qaForceDone', { n: doneCh }));
+      } catch (err) {
+        if (ac.signal.aborted) app.toast(app.t('qaForceStopped'));
+        else app.toast(app.t('qaForceFailed', { name: 'tactile', reason: err?.message || String(err) }), true);
+      } finally {
+        if (forceJob === ac) { forceJob = null; forceJobId = ''; forceProgressText = ''; updateForceUi(); }
+      }
+    }
+
+    fBtn.addEventListener('click', runForceInference);
+    fExport.addEventListener('click', () => {
+      const s = app.session(); if (!s) return;
+      const chs = s.channels.filter(c => c.group === 'tactile' && c.force);
+      if (!chs.length) return;
+      const d = app.dataset(), total = d ? d.timeSec.length : Math.max(...chs.map(c => c.force.length));
+      const hdr = ['frame', 'time_s'];
+      for (const c of chs) hdr.push(c.key + '_fx', c.key + '_fy', c.key + '_fz', c.key + '_shear');
+      const rows = [hdr];
+      for (let i = 0; i < total; i++) {
+        const tSec = d ? M.mediaTime(d, i) : (i / (s.fps || 30));
+        const row = [d ? d.frameIndex[i] : i, Number.isFinite(tSec) ? tSec.toFixed(4) : ''];
+        for (const c of chs) {
+          const mk = d ? M.cameraKey(d, c.key) : null;
+          const vf = (d && mk && d.camVideoFrameIdx?.[mk] && d.camVideoFrameIdx[mk][i] >= 0) ? d.camVideoFrameIdx[mk][i] : i;
+          const f = c.force;
+          if (vf >= 0 && vf < f.length && Number.isFinite(f.fz[vf])) {
+            row.push(f.fx[vf].toFixed(4), f.fy[vf].toFixed(4), f.fz[vf].toFixed(4), f.shear[vf].toFixed(4));
+          } else {
+            row.push('', '', '', '');
+          }
+        }
+        rows.push(row);
+      }
+      app.download(new Blob(['\ufeff', global.RecordingAnalysis.csvText(rows)], { type: 'text/csv;charset=utf-8' }), C.safeFile(s.source) + '-tactile-force.csv');
+      app.toast(app.t('exportDone'));
+    });
+
+    probeBridge(false);
+    app.on('tiles', () => { resetViews(); updateForceUi(); }); app.on('view', resetViews); app.on('locale', () => { updateStatus(); updateForceUi(); });
+    app.on('session', hydrateCachedForces); app.on('force', updateForceUi);
+    app.on('release', () => { cancelForceJob(); gen++; removeViews(); clearBases(); covers.forEach(r => { r.restore?.abort(); r.cover.remove(); }); covers.clear(); baseTime = baseFrame = 0; updateStatus(); updateForceUi(); });
     app.clock.subscribe(f => { if (mode !== 'raw') for (const v of views) draw(v, f.exact, false); });
   }
 
@@ -845,6 +1054,23 @@
       async set(ep, r) { try { await tx('readwrite', s => s.put(r, M.annotationKey(ep))); } catch { loc.set(ep, r); } }
     };
   }
+  function createForceStore() {
+    let conn = null;
+    const open = () => conn || (conn = new Promise(res => {
+      let req; try { req = indexedDB.open('robot-data-viewer-force', 1); } catch { res(null); return; }
+      let done = false; const tm = setTimeout(() => fin(null), 1500), fin = db => { if (done) { db?.close(); return; } done = true; clearTimeout(tm); res(db); };
+      req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('forces')) req.result.createObjectStore('forces'); };
+      req.onerror = req.onblocked = () => fin(null);
+      req.onsuccess = () => { const db = req.result; db.onversionchange = () => { db.close(); conn = null; }; fin(db); };
+    }));
+    const tx = async (mode, fn) => { const db = await open(); if (!db) return null; return new Promise((res, rej) => { const t = db.transaction('forces', mode), r = fn(t.objectStore('forces')); t.oncomplete = () => res(r ? r.result : true); t.onabort = t.onerror = () => rej(t.error); }); };
+    const keyOf = (sk, ch) => sk + '::' + ch;
+    addEventListener('pagehide', e => { if (!e.persisted) conn?.then(db => db?.close()); });
+    return {
+      async get(sk, ch) { try { return await tx('readonly', s => s.get(keyOf(sk, ch))); } catch { return null; } },
+      async set(sk, ch, rec) { try { await tx('readwrite', s => s.put(rec, keyOf(sk, ch))); } catch {} }
+    };
+  }
   function groupFolder(entries) {
     const groups = new Map(), norm = entries.map(e => ({ ...e, name: e.name.replace(/\\/g, '/') }));
     for (const e of norm) {
@@ -942,5 +1168,5 @@
     return { scanFolder: (es, nm, ex) => { const g = groupFolder(es); if (!ex && g.length < 2) return false; if (!g.length) { show(); app.toast(t('qaBatchMissing'), true); return true; } runBatch(g.map(x => { const s = x.prefix.split('/').at(-1) || nm; return { source: s, title: s, identity: s, batchPath: x.prefix || nm, batchFiles: x.files, manifest: x.manifest, fps: 30, lazy: true }; }), nm); return true; } };
   }
 
-  global.NeotePanels = { sampleIndices, packPlotData, buildTactileLut, tactileKernel, walkDirHandle, createSessionStore, createAnnotationStore, groupFolder, installPlots, installTactile, installSpatial, installBatch };
+  global.NeotePanels = { sampleIndices, packPlotData, buildTactileLut, tactileKernel, walkDirHandle, createSessionStore, createAnnotationStore, createForceStore, groupFolder, installPlots, installTactile, installSpatial, installBatch };
 })(globalThis);

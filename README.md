@@ -9,6 +9,9 @@
 3. **联动曲线与单帧检视**：四张帧清单图与旧版 CSV/帧间隔曲线共用 uPlot 引擎，支持拖动定位、Shift+拖动同步缩放与双击重置。非对齐 CSV 按需延迟解析。按 **D** 打开单帧检视器查看诊断、时钟详情、Raw JSON、复制报告或导出拼接 PNG。
 4. **触觉增强与 3588 双臂 3D 空间轨迹**：触觉差分/Turbo 伪彩热力采用 766 项 `Uint32Array` 查找表加速，支持自动选静帧基准与接触占比显示。3D 轨迹引擎原生 1:1 复刻 3588 控制台 `DualTracker3DStage`：自动识别 **Vive（右手系 Z 轴向上）** 与 **PICO（OpenXR Y 轴向上 + 控制器 3D 安装偏置）**，内置离线 WebGL PBR UMI 夹爪（随录制开合角实时张合、侧键点亮指示灯）与 HTC Vive Tracker 3.0 官方网格，支持回放累积/完整轨迹/滑动拖尾、双臂配色/速度热力/夹爪开合着色、世界坐标轴与单体坐标系开关、轨迹点击跳转、右手相对左手实时位姿与轨迹 CSV 导出（同时支持无视频的纯轨迹会话导入）。
 5. **并行批量质检**：支持目录与批量 TAR 扫描，通过可复用 Worker 池并行读取帧清单，点击行按需加载视频，支持筛选、排序、人工打标（IndexedDB + localStorage）与 CSV/JSON 导出。
+6. **触觉三维力解析与同步曲线（20/30N 模型）**：
+   - **纯离线查看**：自动读取各触觉通道目录下已有的 `force.csv` / `force_best4.csv` / `video_best4.csv`，在 uPlot 联动区新增「触觉力 (N)」曲线（支持切换 `Fz / |Shear| / Fx / Fy`）、画面实时角标与 `D` 键单帧检视。
+   - **本地一键推理**：运行 `npm start` 启动本地服务后，在触觉工具栏选择模型（`best4` / `best20`）并点击「解析触觉力」，通过 `tools/serve.mjs` 桥接 `tools/tactile_infer/infer_bridge.py` 逐路计算并自动缓存至 IndexedDB，支持复用当前选定的静帧基准、单路镜像/旋转设置及一键导出对齐 CSV。需准备含 `torch`、`torchvision`、`opencv-python`、`PyYAML` 的 Python 环境（优先自动探测 `tools/tactile_infer/.venv` 或环境变量 `TACTILE_PYTHON`）。
 
 ## 快捷键
 

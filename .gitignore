@@ -1,2 +1,7 @@
 node_modules/
 .playwright-cli/
+tools/tactile_infer/**/*.pth
+tools/tactile_infer/outputs/
+tools/tactile_infer/.venv/
+**/__pycache__/
+*.pyc

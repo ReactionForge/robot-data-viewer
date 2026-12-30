@@ -178,8 +178,10 @@ button.qa-chip:hover { border-color: var(--accent); }
 .custom-actions { margin-bottom: 7px; }
 .channel-checks label { display: flex; gap: 5px; align-items: center; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
 .tactile-tools { margin-bottom: 7px; color: var(--muted); font-size: 11px; }
-.tactile-tools :is(.btn, .segmented button) { min-height: 24px; font-size: 11px; }
+.tactile-tools :is(.btn, .segmented button, select) { min-height: 24px; font-size: 11px; }
+.tactile-tools select { padding: 0 6px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--ink); }
 .tactile-tools input { width: 70px; accent-color: var(--accent); }
+.tactile-sep { color: var(--line-strong); user-select: none; margin: 0 2px; }
 
 .camera-grid { display: grid; grid-template-columns: repeat(var(--grid-tracks, 8), minmax(0, 1fr)); align-items: start; gap: 10px; }
 .camera-card { grid-column: span 2; min-width: 0; border: 1px solid var(--line-strong); border-radius: 11px; background: var(--surface); contain: layout style; }
@@ -208,6 +210,7 @@ button.qa-chip:hover { border-color: var(--accent); }
 .camera-foot { height: 24px; padding: 4px 8px; border-radius: 0 0 10px 10px; color: var(--muted); font: 11px/1.4 var(--mono); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; contain: strict; }
 .frame-osd, .frame-alert { position: absolute; top: 6px; z-index: 2; border-radius: 5px; background: #161c18dd; color: #fff; padding: 2px 5px; font: 600 10px/1.2 var(--mono); }
 .frame-osd { left: 6px; pointer-events: none; will-change: contents; contain: layout style; }
+.force-osd { position: absolute; left: 6px; bottom: 6px; z-index: 2; border-radius: 5px; background: #101d19e0; border: 1px solid #6ee7b744; color: #86efac; padding: 2px 6px; font: 600 10.5px/1.25 var(--mono); pointer-events: none; will-change: contents; contain: layout style; }
 .frame-alert { right: 6px; border: 0; background: #754310; color: #ffe5b1; }
 .camera-card[data-anomaly="SYNTHETIC"] { outline: 2px solid #d4534d; outline-offset: -2px; }
 .camera-card[data-anomaly="SYNTHETIC"] .frame-alert { background: #a0322b; color: #fff; }

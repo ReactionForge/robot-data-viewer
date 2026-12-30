@@ -34,7 +34,7 @@
     step: { inFlight: false, pendingIdx: -1 },
     tr: { en: null, act: '', cur: '', frame: '', title: '', ratio: -1, focus: '' }
   };
-  const clock = M.clock(), listeners = new Map(), downloads = new Map(), numFmts = new Map(), annStore = P.createAnnotationStore(), sessionStore = P.createSessionStore();
+  const clock = M.clock(), listeners = new Map(), downloads = new Map(), numFmts = new Map(), annStore = P.createAnnotationStore(), sessionStore = P.createSessionStore(), forceStore = P.createForceStore();
   let persistSaveTm = 0, sessionStoreReady = null;
   const slimQa = qa => qa ? { grade: qa.grade, frames: qa.frames, duration: qa.duration, fps: qa.fps, cameraCount: qa.cameraCount } : null;
   const schedulePersistState = () => {
@@ -143,13 +143,27 @@
 
     const channels = [...videos].sort(([a], [b]) => (C.resolveRole(a)?.order ?? 99) - (C.resolveRole(b)?.order ?? 99) || a.localeCompare(b)).map(([key, { entry, dir, segments }]) => {
       const sp = C.resolveRole(key), mc = m3.cameras[key] || (sp && (m3.cameras[sp.role] || m3.cameras[sp.channel])) || {};
-      return { key, dir, blob: entry.blob, segments: segments || null, group: sp ? sp.group : (/tactile/i.test(key) ? 'tactile' : 'main'), hz: mc.hz ?? null, rawHz: mc.rawHz ?? null, frames: mc.frames ?? null, ptsOffsetMs: mc.ptsOffsetMs ?? null, required: mc.required ?? true, width: 0, height: 0, duration: 0, timing: null, rawTiming: null, offset: null, url: null, video: null, rightVideo: null };
+      return { key, dir, blob: entry.blob, segments: segments || null, group: sp ? sp.group : (/tactile/i.test(key) ? 'tactile' : 'main'), hz: mc.hz ?? null, rawHz: mc.rawHz ?? null, frames: mc.frames ?? null, ptsOffsetMs: mc.ptsOffsetMs ?? null, required: mc.required ?? true, width: 0, height: 0, duration: 0, timing: null, rawTiming: null, force: null, offset: null, url: null, video: null, rightVideo: null };
     });
     const files = new Map(paths.map(e => [e.name.toLowerCase(), e])), tsNames = new Set();
+    const forceNames = ['force.csv', 'force_best4_aligned.csv', 'force_best20_aligned.csv', 'force_best4.csv', 'force_best20.csv', 'video_best4.csv', 'video_best20.csv'];
     await Promise.all(channels.map(async ch => {
-      const e = files.get((ch.dir + '/timestamps.csv').toLowerCase()); if (!e) return;
-      tsNames.add(e.name);
-      try { const { timing, table } = A.readTiming(await e.blob.text(), ch.hz, schema); ch.timing = timing; if (table.text) ch._ts = { table, name: e.name }; } catch { malformed++; }
+      const e = files.get((ch.dir + '/timestamps.csv').toLowerCase());
+      if (e) {
+        tsNames.add(e.name);
+        try { const { timing, table } = A.readTiming(await e.blob.text(), ch.hz, schema); ch.timing = timing; if (table.text) ch._ts = { table, name: e.name }; } catch { malformed++; }
+      }
+      if (ch.group === 'tactile') {
+        for (const fn of forceNames) {
+          const fe = files.get((ch.dir + '/' + fn).toLowerCase());
+          if (!fe) continue;
+          tsNames.add(fe.name);
+          try {
+            const parsed = A.parseTactileForceCsv(await fe.blob.text(), ch.frames || 0, { source: 'file' });
+            if (parsed) { ch.force = parsed; break; }
+          } catch { malformed++; }
+        }
+      }
     }));
 
     const alignment = A.alignChannels(channels), reference = channels.filter(c => c.offset !== null).sort((a, b) => a.offset - b.offset)[0] || channels[0] || { key: 'pose', hz: m3.outputFps || 30, offset: 0, frames: 0, timing: null };
@@ -345,7 +359,7 @@
     if (window.ViewerFrameEngine?.createController) S.frameEngine = window.ViewerFrameEngine.createController();
     $('legacyCharts').open = !s.manifest; $('legacyCharts').querySelector('summary').hidden = !s.manifest;
     updateDuration(); setView(!s.channels.length ? 'spatial' : initPlay ? (s.manifest ? 'linked' : 'cameras') : S.view);
-    renderChecks(); renderCards(); seek(S.time); activateManifest(s); attachFrameEngine(s);
+    renderChecks(); renderCards(); seek(S.time); activateManifest(s); attachFrameEngine(s); emit('session', s);
     if (initPlay && S.duration) { S.autoStart = false; play(); }
     schedulePersistState();
   }
@@ -506,7 +520,7 @@
     const isMirror = eye === 'right';
     const mirrorCanvas = isMirror ? el('canvas', { class: 'stereo-mirror-canvas', attrs: { 'aria-hidden': 'true' } }) : null;
     if (mirrorCanvas) { mirrorCanvas.style.cssText = 'width:100%;height:100%;display:block;object-fit:fill;'; }
-    const video = ch.video, status = el('div', { class: 'media-status', hidden: true }), hud = el('span', { class: 'frame-osd', hidden: true });
+    const video = ch.video, status = el('div', { class: 'media-status', hidden: true }), hud = el('span', { class: 'frame-osd', hidden: true }), forceOsd = el('span', { class: 'force-osd', hidden: true });
     const precisionCanvas = el('canvas', { class: 'precision-canvas', attrs: { 'aria-hidden': 'true' } });
     const anomaly = el('button', { type: 'button', class: 'frame-alert', hidden: true, on: { click: () => {
       $('frameInspector').hidden = false; $('qaInspectorBtn').setAttribute('aria-expanded', 'true'); S.inspIdx = -2; updateInspector({ ...clock.current, exact: true });
@@ -515,14 +529,14 @@
       if (r) { r.classList.add('inspect-highlight'); r.scrollIntoView({ block: 'nearest' }); }
     } } });
     const slot = el('div', { class: 'video-slot' }, isMirror ? mirrorCanvas : video);
-    const wrap = el('div', { class: 'media-frame' + (eye ? ' eye eye-' + eye : ''), on: { dblclick: () => openFocus(ch, eye) } }, slot, precisionCanvas, status, hud, anomaly);
+    const wrap = el('div', { class: 'media-frame' + (eye ? ' eye eye-' + eye : ''), on: { dblclick: () => openFocus(ch, eye) } }, slot, precisionCanvas, status, hud, forceOsd, anomaly);
     const timing = el('div', { class: 'camera-foot' });
     const card = el('article', { class: 'camera-card ' + (isOverview(ch) ? (eye ? 'eye-card' : 'overview') : ch.group === 'main' ? 'main-camera' : 'tactile-camera'), dataset: eye ? { eye } : null },
       el('div', { class: 'camera-head' }, el('span', { class: 'camera-dot' }), el('h3', { text: name, title: name }), res, el('div', { class: 'camera-tools' }, rotB, mirB), exp), wrap, timing);
     const tl = {
       card, channel: ch, eye, video, isMirror, mirrorCanvas, mirrorCtx: mirrorCanvas ? mirrorCanvas.getContext('2d') : null,
-      precisionCanvas, wrap, res, timing, status, hud, anomaly, rotB, mirB,
-      mKey: camKeyOf(ch), baseFoot: '', statusKey: '', anomalyText: '', contactPct: null, lastFoot: '', lastHud: ''
+      precisionCanvas, wrap, res, timing, status, hud, forceOsd, anomaly, rotB, mirB,
+      mKey: camKeyOf(ch), baseFoot: '', statusKey: '', anomalyText: '', contactPct: null, lastFoot: '', lastHud: '', lastForceHud: ''
     };
     updateCardMeta(tl); orientTile(tl); return tl;
   }
@@ -1201,6 +1215,22 @@
       }
     }
   };
+  function tactileForceAt(ch, f) {
+    const fc = ch?.force; if (!fc) return null;
+    const d = f?.data, i = f?.index ?? -1;
+    let vf = -1;
+    if (d && i >= 0) {
+      const mk = camKeyOf(ch);
+      vf = (mk && d.camVideoFrameIdx?.[mk] && i < d.camVideoFrameIdx[mk].length && d.camVideoFrameIdx[mk][i] >= 0) ? d.camVideoFrameIdx[mk][i] : i;
+    } else if (S.session) {
+      const lt = localTime(ch, f?.time ?? S.time);
+      vf = Math.max(0, Math.round(lt * (ch.hz || S.session.fps || 30)));
+    }
+    if (vf < 0 || vf >= fc.length) return null;
+    const fz = fc.fz[vf], shear = fc.shear[vf], fx = fc.fx[vf], fy = fc.fy[vf];
+    if (!Number.isFinite(fz) && !Number.isFinite(shear)) return null;
+    return { vf, fx, fy, fz, shear, valid: !!fc.valid[vf], preset: fc.preset };
+  }
   function updateCameraHuds(f) {
     const { index: i, data: d } = f;
     const exact = !!f.exact || !f.playing;
@@ -1228,6 +1258,16 @@
           if (tl.lastHud !== hudTxt) { tl.lastHud = hudTxt; tl.hud.textContent = hudTxt; }
         }
       } else if (!tl.hud.hidden) { tl.hud.hidden = true; }
+      if (tl.forceOsd) {
+        const fv = tl.channel.force ? tactileForceAt(tl.channel, f) : null;
+        if (fv) {
+          const fTxt = 'Fz ' + (Number.isFinite(fv.fz) ? fv.fz.toFixed(2) : '—') + 'N · S ' + (Number.isFinite(fv.shear) ? fv.shear.toFixed(2) : '—') + 'N';
+          if (tl.forceOsd.hidden) tl.forceOsd.hidden = false;
+          if (tl.lastForceHud !== fTxt) { tl.lastForceHud = fTxt; tl.forceOsd.textContent = fTxt; }
+        } else if (!tl.forceOsd.hidden) {
+          tl.forceOsd.hidden = true;
+        }
+      }
     }
   }
   const reasonText = mask => MASK_LBL.filter(([bit]) => (mask & bit) && !(bit === B.SYNC_WARN && (mask & B.SYNC_FAIL))).map(([, k]) => t(k)).join(' · ');
@@ -1376,6 +1416,20 @@
         if (on) { setText(row.dt, flds[j][0]); setText(row.dd, flds[j][1]); setClass(row.dd, flds[j][2]); }
       }
     }
+    const forceChs = (S.session?.channels || []).filter(c => c.group === 'tactile' && c.force);
+    $('inspectForceSection').hidden = !forceChs.length;
+    if (forceChs.length) {
+      const fHost = $('inspectForce');
+      fHost.replaceChildren(...forceChs.map(c => {
+        const fv = tactileForceAt(c, f);
+        const dl = el('dl', {},
+          el('dt', { text: 'Fz (N)' }), el('dd', { text: fv && Number.isFinite(fv.fz) ? fv.fz.toFixed(3) : '—' }),
+          el('dt', { text: '|Shear| (N)' }), el('dd', { text: fv && Number.isFinite(fv.shear) ? fv.shear.toFixed(3) : '—' }),
+          el('dt', { text: 'Fx / Fy (N)' }), el('dd', { text: fv && Number.isFinite(fv.fx) && Number.isFinite(fv.fy) ? fv.fx.toFixed(2) + ' / ' + fv.fy.toFixed(2) : '—' })
+        );
+        return el('div', { class: 'inspect-sensor' }, el('strong', { text: label(c) + ' (' + c.force.preset + ')' }), dl);
+      }));
+    }
     const posePairs = qa?.poseEnabled === false ? [[t('qaPose'), t('qaPoseDisabled')]] : ['left', 'right'].flatMap(sd => {
       const rp = raw.poses?.['tracker_' + sd], en = sd === 'left' ? qa?.poseLeftEnabled : qa?.poseRightEnabled, armN = t(sd === 'left' ? 'qaLeftArm' : 'qaRightArm');
       if (!en) return [[armN, t('qaUnconfigured')]];
@@ -1470,9 +1524,10 @@
     emit('locale');
   }
 
-  const appApi = { t, describe, setPressed, label, timeText, number, percent, toast, seek, pause, seekFrame, download, clock, on, emit, updateGrid, localTime, syncMedia, updateTileContact, scanEpisode, registerEpisode, openEpisode, setMark, refreshSidebar: renderSidebar, issueLabel, markLabel, markTypes: MARKS, session: () => S.session, dataset: () => S.dataset, tiles: () => S.tiles, view: () => S.view, lang: () => prefs.lang, duration: () => S.duration, playing: () => S.playing, thresholds: () => S.thresholds };
+  const appApi = { t, describe, setPressed, label, timeText, number, percent, toast, seek, pause, seekFrame, download, clock, on, emit, updateGrid, localTime, syncMedia, updateTileContact, channelTransform: tfOf, forceStore, scanEpisode, registerEpisode, openEpisode, setMark, refreshSidebar: renderSidebar, issueLabel, markLabel, markTypes: MARKS, session: () => S.session, dataset: () => S.dataset, tiles: () => S.tiles, view: () => S.view, lang: () => prefs.lang, duration: () => S.duration, playing: () => S.playing, thresholds: () => S.thresholds };
   const plots = P.installPlots(appApi); P.installTactile(appApi); P.installSpatial(appApi); const batch = P.installBatch(appApi);
   clock.subscribe(f => { updateCameraHuds(f); moveTlCursor(f); updateInspector(f); });
+  on('force', () => { S.hudIdx = S.inspIdx = -2; updateCameraHuds({ ...clock.current, exact: true }); updateInspector({ ...clock.current, exact: true }); });
 
   const jumpAnomaly = dir => {
     const { data, index } = clock.current; if (!data) return;

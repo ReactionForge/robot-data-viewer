@@ -348,6 +348,66 @@
     for (const c of channels) c.offset = origin !== null && ref.ch.includes(c) ? (c.timing.first - origin) / 1000 : null;
     return { origin, clock: ok ? ref.clock : null, measured: meas.length };
   }
+
+  function parseTactileForceCsv(text, expectedFrames = 0, meta = {}) {
+    if (typeof text !== 'string' || !text.trim()) return null;
+    const clean = text.replace(/^\uFEFF/, '');
+    const nl = clean.indexOf('\n');
+    const hdrLine = (nl >= 0 ? clean.slice(0, nl) : clean).replace(/\r$/, '');
+    const headers = hdrLine.split(',').map(h => h.trim().toLowerCase());
+    const idxOf = (...names) => { for (const nm of names) { const j = headers.indexOf(nm); if (j >= 0) return j; } return -1; };
+    const iFrame = idxOf('frame', 'frame_index', 'video_frame_index');
+    const iFx = idxOf('fx'), iFy = idxOf('fy'), iFz = idxOf('fz'), iShear = idxOf('shear', 'shear_n', 'ft');
+    const iValid = idxOf('valid'), iPreset = idxOf('preset'), iTime = idxOf('time_s', 'timestamp_ms');
+    if (iFz < 0 && iShear < 0 && iFx < 0 && iFy < 0) return null;
+    const rows = [];
+    let maxFrame = Math.max(0, (Number(expectedFrames) || 0) - 1);
+    let preset = meta.preset || '';
+    let seq = 0;
+    const lines = nl >= 0 ? clean.slice(nl + 1).split(/\r?\n/) : [];
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li].trim();
+      if (!line) continue;
+      const cols = line.split(',');
+      const num = idx => { if (idx < 0) return NaN; const s = cols[idx]?.trim(); return s ? Number(s) : NaN; };
+      const f = iFrame >= 0 ? Math.round(num(iFrame)) : seq;
+      seq++;
+      if (!Number.isFinite(f) || f < 0) continue;
+      const fx = num(iFx), fy = num(iFy), fz = num(iFz);
+      let shear = num(iShear);
+      if (!Number.isFinite(shear) && Number.isFinite(fx) && Number.isFinite(fy)) shear = Math.hypot(fx, fy);
+      const vRaw = num(iValid);
+      const valid = iValid >= 0 && Number.isFinite(vRaw) ? (vRaw ? 1 : 0) : 1;
+      if (!preset && iPreset >= 0 && cols[iPreset]) preset = cols[iPreset].trim();
+      if (f > maxFrame) maxFrame = f;
+      rows.push([f, fx, fy, fz, shear, valid]);
+    }
+    if (!rows.length) return null;
+    const len = maxFrame + 1;
+    const fx = new Float32Array(len).fill(NaN);
+    const fy = new Float32Array(len).fill(NaN);
+    const fz = new Float32Array(len).fill(NaN);
+    const shear = new Float32Array(len).fill(NaN);
+    const valid = new Uint8Array(len);
+    let validCount = 0, peakFz = 0, peakShear = 0;
+    for (let k = 0; k < rows.length; k++) {
+      const [f, x, y, z, s, v] = rows[k];
+      fx[f] = x; fy[f] = y; fz[f] = z; shear[f] = s; valid[f] = v;
+      if (v) {
+        validCount++;
+        if (Number.isFinite(z)) peakFz = Math.max(peakFz, Math.abs(z));
+        if (Number.isFinite(s)) peakShear = Math.max(peakShear, Math.abs(s));
+      }
+    }
+    return {
+      length: len, count: rows.length, validCount, fx, fy, fz, shear, valid,
+      peakFz, peakShear, preset: preset || 'best4',
+      source: meta.source || (iTime >= 0 ? 'csv' : 'infer'),
+      bgStart: meta.bgStart ?? 0,
+      zeroWarning: !!meta.zeroWarning,
+      csv: text
+    };
+  }
   const lowerBound = (a, v) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >>> 1; if (a[m] < v) lo = m + 1; else hi = m; } return lo; };
   const csvText = rows => rows.map(r => r.map(v => { if (v == null) return ''; let s = String(v); if (typeof v === 'string' && /^[\s\r\n]*[=+@-]/.test(s)) s = "'" + s; return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n') + '\r\n';
 
@@ -661,6 +721,24 @@
     qaTactileAuto: ['自动选静帧基准', 'Auto baseline'], qaTactile: ['触觉增强', 'Tactile'], qaTactileRaw: ['原图', 'Raw'], qaTactileDiff: ['差分', 'Diff'], qaTactileHeat: ['热力', 'Heat'],
     qaTactileBase: ['以当前帧为基准', 'Use current'], qaTactileGain: ['灵敏度', 'Gain'], qaTactilePending: ['采样基准…', 'Sampling…'], qaTactileBaseline: ['基准帧 {time}', 'Base {time}'],
     qaTactileUnavailable: ['部分触觉基准读取失败。', 'Some baselines failed.'], qaTactileReadError: ['触觉读取失败。', 'Tactile read failed.'],
+    qaPlotForce: ['触觉力 (N)', 'Tactile force (N)'],
+    qaPlotForceNote: ['4 路触觉估计三维力（单位 N）；支持读取会话内 force.csv 或通过本地 infer.zip 模型一键解析。', 'Estimated 3D tactile forces (N) from session force.csv or local infer.zip bridge.'],
+    qaPlotFz: ['法向力 Fz (N)', 'Normal Fz (N)'], qaPlotShear: ['切向合力 |Shear| (N)', 'Shear |S| (N)'],
+    qaPlotFx: ['切向 Fx (N)', 'Shear Fx (N)'], qaPlotFy: ['切向 Fy (N)', 'Shear Fy (N)'],
+    qaForceEmpty: ['暂无触觉力数据：可在触觉工具栏点击「解析触觉力」，或将 force.csv 放入触觉目录。', 'No tactile force data yet: click "Infer force" in Tactile tools or place force.csv in the tactile channel folder.'],
+    qaForceInfer: ['解析触觉力', 'Infer force'], qaForceStop: ['停止解析', 'Stop'], qaForceExport: ['导出力 CSV', 'Export force'],
+    qaForcePreset: ['触觉力模型', 'Force model'],
+    qaForceReady: ['力模型就绪 ({dev})', 'Force ready ({dev})'],
+    qaForceOffline: ['未连本地服务（请双击「启动工作台.bat」后点击重试）', 'Local server offline (run 启动工作台.bat, then click to reconnect)'],
+    qaForceNoEnv: ['Python 推理环境未就绪（点击重试）', 'Python bridge unavailable (click to retry)'],
+    qaForceRunning: ['解析 {name} ({done}/{total})…', 'Inferring {name} ({done}/{total})…'],
+    qaForceCalibrating: ['标定 {name} 空载零点…', 'Calibrating {name} baseline…'],
+    qaForceDone: ['已完成 {n} 路触觉力解析。', 'Inferred tactile force for {n} channel(s).'],
+    qaForceStopped: ['已取消触觉力解析。', 'Tactile force inference cancelled.'],
+    qaForceZeroWarn: ['{name} 零点力偏大，建议先切到空载静帧点「以当前帧为基准」后重试。', '{name} zero-point force is high; select an unloaded baseline frame and retry.'],
+    qaForceFailed: ['{name} 解析失败：{reason}', '{name} inference failed: {reason}'],
+    qaForceDetails: ['触觉力 (N)', 'Tactile force (N)'],
+    qaForceCached: ['已加载 {n} 路触觉力数据', '{n} tactile force channel(s) loaded'],
     qaSpatial: ['双臂空间轨迹', 'Dual-Arm Trajectory'], qaSpatialTab: ['3D 轨迹', '3D Trajectory'],
     qaSpatialOpen: ['展开 3D 轨迹', 'Show 3D'], qaSpatialClose: ['收起 3D', 'Hide 3D'],
     qaSpatialReset: ['复位视角', 'Reset view'], qaSpatialLoading: ['加载 3D 舞台…', 'Loading 3D stage…'], qaSpatialUnsupported: ['WebGL 不可用，已切换 2D 投影。', 'WebGL unavailable; 2D fallback active.'],
@@ -1744,7 +1822,7 @@
   global.ViewerFrameEngine = { parseMp4IndexFromBytes, parseMp4Index, createController };
   global.ViewerStrings = ViewerStrings;
   global.TarReader = { readTar };
-  global.RecordingAnalysis = { parseCsv, readTiming, readSignals, alignChannels, lowerBound, csvText, positive };
+  global.RecordingAnalysis = { parseCsv, readTiming, readSignals, alignChannels, parseTactileForceCsv, lowerBound, csvText, positive };
   global.RobotManifest = { bits, sensorFlags, defaults, loadThresholds, manifestEntry, run, cameraKey, lowerBound, nearest, mediaTime, annotationKey, rawAt, clock };
-  global.NeoteCore = { ROLES, resolveRole, isOverviewKey, isStereoSize, parseSessionMeta, parseTrackerInfo, parsePoseCsvDataset, $, $$, el, clamp, positive, safeFile, storeGet, storeSet, storeJson, storeSaveJson, safeBigIntDiff, MAX_POOL };
+  global.NeoteCore = { ROLES, resolveRole, isOverviewKey, isStereoSize, parseSessionMeta, parseTrackerInfo, parsePoseCsvDataset, parseTactileForceCsv, $, $$, el, clamp, positive, safeFile, storeGet, storeSet, storeJson, storeSaveJson, safeBigIntDiff, MAX_POOL };
 })(globalThis);

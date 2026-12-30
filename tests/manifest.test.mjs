@@ -467,3 +467,25 @@ test('manifest-worker transfers camVideoFrameIdx Int32Array including synthetic 
   assert.equal(dataset.camVideoFrameIdx.custom[1], 0);
   assert.ok(dataset.camVideoFrameIdx.custom[2] < 0);
 });
+
+test('parseTactileForceCsv aligns both infer_video.py and bridge CSVs by 0-based frame index', () => {
+  const rawCsv = 'frame,time_s,fx,fy,fz,shear,preset\n30,0.5000,0.3000,-0.4000,6.2500,0.5000,best4\n31,0.5167,0.6000,0.8000,8.5000,1.0000,best4\n';
+  const parsed = A.parseTactileForceCsv(rawCsv, 40);
+  assert.ok(parsed);
+  assert.equal(parsed.length, 40);
+  assert.equal(parsed.count, 2);
+  assert.equal(parsed.validCount, 2);
+  assert.equal(parsed.preset, 'best4');
+  assert.ok(Number.isNaN(parsed.fz[0]));
+  assert.ok(Math.abs(parsed.fz[30] - 6.25) < 1e-4);
+  assert.ok(Math.abs(parsed.shear[31] - 1.0) < 1e-4);
+  assert.ok(Math.abs(parsed.peakFz - 8.5) < 1e-4);
+
+  const bridgeCsv = 'frame,time_s,fx,fy,fz,shear,valid,preset\n0,0.0000,0,0,0,0,0,best20\n1,0.0167,1.2,1.6,4.0,,1,best20\n';
+  const p2 = A.parseTactileForceCsv(bridgeCsv, 2);
+  assert.ok(p2);
+  assert.equal(p2.valid[0], 0);
+  assert.equal(p2.valid[1], 1);
+  assert.equal(p2.preset, 'best20');
+  assert.ok(Math.abs(p2.shear[1] - 2.0) < 1e-4);
+});
