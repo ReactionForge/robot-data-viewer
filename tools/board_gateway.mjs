@@ -733,12 +733,26 @@ export function createBoardGateway({
         }
       }
 
-      // Deduplicate by IP (prefer manual or online entry)
+      // Deduplicate by physical board identity (hostname/mdnsHost when distinct from IP, else ip:port).
+      // Prefer manual entry, online status, 192.168.x.x LAN IP over virtual/VPN 10.x/172.x, then lower latency.
+      const ipRank = ip => (/^192\.168\./.test(ip || '') ? 3 : /^172\./.test(ip || '') ? 2 : /^10\./.test(ip || '') ? 1 : 0);
+      const boardKey = b => {
+        const h = String(b.mdnsHost || b.hostname || '').replace(/\.local$/i, '').trim().toLowerCase();
+        if (h && !net.isIP(h) && h !== 'localhost' && h !== 'rk3588') return `host:${h}:${b.port}`;
+        return b.ip ? `ip:${b.ip}:${b.port}` : b.id;
+      };
+      const isBetter = (cand, prev) => {
+        if (cand.online !== prev.online) return cand.online;
+        if (cand.manual !== prev.manual) return cand.manual;
+        const rDiff = ipRank(cand.ip) - ipRank(prev.ip);
+        if (rDiff !== 0) return rDiff > 0;
+        return (cand.latencyMs ?? 9999) < (prev.latencyMs ?? 9999);
+      };
       const dedup = new Map();
       for (const b of firstPass) {
-        const k = b.ip ? `${b.ip}:${b.port}` : b.id;
+        const k = boardKey(b);
         const prev = dedup.get(k);
-        if (!prev || (!prev.online && b.online) || (b.manual && !prev.manual)) {
+        if (!prev || isBetter(b, prev)) {
           if (prev?.manual) { b.manual = true; if (prev.alias && !b.alias) { b.alias = prev.alias; b.label = prev.alias; } }
           dedup.set(k, b);
         }

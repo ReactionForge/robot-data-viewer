@@ -83,6 +83,97 @@
     return [r * R, p * R, yaw * R];
   }
 
+  function quatAngleDegWxyz(a, b) {
+    const qa = quatUnitWxyz(a), qb = quatUnitWxyz(b);
+    if (!qa || !qb) return NaN;
+    const dot = Math.min(1, Math.abs(qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3]));
+    return (2 * Math.acos(dot) * 180) / Math.PI;
+  }
+
+  function computePoseAdjacentDelta(dataset) {
+    const n = dataset?.timeSec?.length || 0;
+    const ts = dataset?.timeSec;
+    const buildSide = side => {
+      const pm = dataset?.poseValidMask?.[side];
+      const pos = dataset?.pose?.[side]?.position;
+      const quat = dataset?.pose?.[side]?.quaternion;
+      const dx = new Float32Array(n).fill(NaN);
+      const dy = new Float32Array(n).fill(NaN);
+      const dz = new Float32Array(n).fill(NaN);
+      const dxMm = new Float32Array(n).fill(NaN);
+      const dyMm = new Float32Array(n).fill(NaN);
+      const dzMm = new Float32Array(n).fill(NaN);
+      const stepM = new Float32Array(n).fill(NaN);
+      const stepMm = new Float32Array(n).fill(NaN);
+      const rotDeg = new Float32Array(n).fill(NaN);
+      const frameGap = new Int32Array(n);
+      const dtMs = new Float32Array(n).fill(NaN);
+      let maxStepM = 0, maxStepMm = 0, maxStepIdx = -1;
+      let maxRotDeg = 0, maxRotIdx = -1, count = 0;
+      if (pm && pos && n > 0) {
+        let prevI = -1, prevQ = null;
+        for (let i = 0; i < n; i++) {
+          if (!pm[i]) continue;
+          const o = i * 3;
+          const x = pos[o], y = pos[o + 1], z = pos[o + 2];
+          if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+          const curQ = quat ? quatXyzwToWxyz(quat, i * 4) : null;
+          if (prevI >= 0) {
+            const po = prevI * 3;
+            const ddx = x - pos[po], ddy = y - pos[po + 1], ddz = z - pos[po + 2];
+            const st = Math.hypot(ddx, ddy, ddz);
+            const stMm = st * 1000;
+            dx[i] = ddx; dy[i] = ddy; dz[i] = ddz;
+            dxMm[i] = ddx * 1000; dyMm[i] = ddy * 1000; dzMm[i] = ddz * 1000;
+            stepM[i] = st; stepMm[i] = stMm;
+            frameGap[i] = i - prevI;
+            if (ts) dtMs[i] = (ts[i] - ts[prevI]) * 1000;
+            count++;
+            if (st > maxStepM) { maxStepM = st; maxStepMm = stMm; maxStepIdx = i; }
+            if (curQ && prevQ) {
+              const ang = quatAngleDegWxyz(prevQ, curQ);
+              if (Number.isFinite(ang)) {
+                rotDeg[i] = ang;
+                if (ang > maxRotDeg) { maxRotDeg = ang; maxRotIdx = i; }
+              }
+            }
+          }
+          prevI = i;
+          prevQ = curQ;
+        }
+      }
+      return {
+        dx, dy, dz, dxMm, dyMm, dzMm, stepM, stepMm, rotDeg, frameGap, dtMs,
+        maxStepM, maxStepMm, maxStepIdx, maxRotDeg, maxRotIdx, count
+      };
+    };
+    return { length: n, left: buildSide('left'), right: buildSide('right') };
+  }
+
+  function collectPoseJumpFrames(delta, opts = {}) {
+    if (!delta || !delta.length) return { frames: [], maxLeft: NaN, maxRight: NaN };
+    const mode = opts.mode || 'norm';
+    const thrMm = Number.isFinite(opts.thresholdMm) ? opts.thresholdMm : 50;
+    const thrDeg = Number.isFinite(opts.thresholdDeg) ? opts.thresholdDeg : 15;
+    const useL = opts.useLeft !== false && delta.left.count > 0;
+    const useR = opts.useRight !== false && delta.right.count > 0;
+    const isRot = mode === 'rot';
+    const thr = isRot ? thrDeg : thrMm;
+    const arrL = useL ? (isRot ? delta.left.rotDeg : delta.left.stepMm) : null;
+    const arrR = useR ? (isRot ? delta.right.rotDeg : delta.right.stepMm) : null;
+    const frames = [];
+    for (let i = 0; i < delta.length; i++) {
+      const vl = arrL ? arrL[i] : NaN;
+      const vr = arrR ? arrR[i] : NaN;
+      if ((Number.isFinite(vl) && vl >= thr) || (Number.isFinite(vr) && vr >= thr)) frames.push(i);
+    }
+    return {
+      frames,
+      maxLeft: useL ? (isRot ? delta.left.maxRotDeg : delta.left.maxStepMm) : NaN,
+      maxRight: useR ? (isRot ? delta.right.maxRotDeg : delta.right.maxStepMm) : NaN
+    };
+  }
+
   function picoMountOffset(serial, side) {
     const s = String(serial || '');
     if (s.includes('PICO_CONTROLLER_LEFT')) return Q_PICO_LEFT_MOUNT;
@@ -163,7 +254,8 @@
     VIVE_WORLD_AXES, OPENXR_WORLD_AXES, ARM_COLORS, AXIS_COLORS,
     UMI_BODY_AXES_IN_TRACKER_HEAD, umiToTrackerHead, toStagePos,
     quatUnitWxyz, quatXyzwToWxyz, quatMulWxyz, rotateVec3ByQuat,
-    eulerDegFromQuatWxyz, picoMountOffset, resolveStageQuat,
+    eulerDegFromQuatWxyz, quatAngleDegWxyz, computePoseAdjacentDelta, collectPoseJumpFrames,
+    picoMountOffset, resolveStageQuat,
     computeRelativeRightToLeft, resolveFrameInfo, speedColor, gripColor
   };
 })(globalThis);

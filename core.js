@@ -529,6 +529,19 @@
     const elapsed = n > 1 ? timeSec[n - 1] - timeSec[0] : 0;
     const fps = n > 1 && elapsed > 0 ? (n - 1) / elapsed : fallbackFps;
     const duration = Math.max(1e-3, elapsed + 1 / fps);
+    let poseJumpCount = 0, maxPoseStepM = 0; const poseJumpFrames = [];
+    for (let i = 1; i < n; i++) {
+      let jmp = false; const dt = timeSec[i] - timeSec[i - 1];
+      for (const side of ['left', 'right']) {
+        const pm = poseValidMask[side], pos = pose[side].position;
+        if (pm[i] && pm[i - 1]) {
+          const o = i * 3, st = Math.hypot(pos[o] - pos[o - 3], pos[o + 1] - pos[o - 2], pos[o + 2] - pos[o - 1]);
+          if (st > maxPoseStepM) maxPoseStepM = st;
+          if (dt > 0 && st > 0.15 && st / dt > 3) jmp = true;
+        }
+      }
+      if (jmp) { poseJumpCount++; if (poseJumpFrames.length < 50) poseJumpFrames.push(i); }
+    }
     const poseNames = { left: l?.name || null, right: r?.name || null };
     const isPicoPose = Boolean(l?.isPico || r?.isPico);
     const emptyGrip = () => ({ angleDeg: new Float32Array(n).fill(NaN), buttonPressed: new Uint8Array(n), flags: new Uint8Array(n) });
@@ -539,7 +552,7 @@
       imu: { hasOrientation: false, orientation: new Float32Array(0), accelNorm: new Float32Array(0), ax: new Float32Array(0), ay: new Float32Array(0), az: new Float32Array(0), flags: new Uint8Array(0) },
       summary: {
         frames: n, duration, fps, poseEnabled: poseLeft > 0 || poseRight > 0, poseLeftEnabled: poseLeft > 0, poseRightEnabled: poseRight > 0,
-        count: { poseLeft, poseRight, poseMissing: 0, poseDr }, poseJumpCount: 0, maxPoseStepM: 0, poseJumpFrames: [],
+        count: { poseLeft, poseRight, poseMissing: 0, poseDr }, poseJumpCount, maxPoseStepM, poseJumpFrames,
         poseNames, isPicoPose, poseTotalDistM, posePeakSpeedMps, meanAccelNorm: null
       }
     };
@@ -758,6 +771,22 @@
     qaPlotPoseLeftArm: ['左臂', 'Left'],
     qaPlotPoseRightArm: ['右臂', 'Right'],
     qaPlotPoseBase: ['双臂基线 |Δ|', 'Baseline |Δ|'],
+    qaPlotPoseDelta: ['位姿相邻采样位移', 'Pose Adjacent Step'],
+    qaPlotPoseDeltaNote: ['相邻有效采样间的位姿位移与姿态角变化，用于快速排查 PICO / 追踪跳变；点击图例开关曲线，拖动定位、Shift+拖动缩放。', 'Pose position and rotation delta between adjacent valid samples for spotting PICO/tracking jumps; toggle series via legend, drag to seek, Shift-drag to zoom.'],
+    qaPlotPoseDeltaNorm: ['双臂位移 ‖Δp‖ (mm)', 'Dual-Arm ‖Δp‖ (mm)'],
+    qaPlotPoseDeltaXyz: ['双臂轴向 ΔXYZ (mm)', 'Dual-Arm ΔXYZ (mm)'],
+    qaPlotPoseDeltaLeft: ['左臂 ΔXYZ / ‖Δp‖ (mm)', 'Left ΔXYZ / ‖Δp‖ (mm)'],
+    qaPlotPoseDeltaRight: ['右臂 ΔXYZ / ‖Δp‖ (mm)', 'Right ΔXYZ / ‖Δp‖ (mm)'],
+    qaPlotPoseDeltaRot: ['姿态角变化 Δθ (°)', 'Rotation Step Δθ (°)'],
+    qaPlotPoseDeltaAxisMm: ['相邻位移 (mm)', 'Step (mm)'],
+    qaPlotPoseDeltaAxisDeg: ['姿态角变化 (°)', 'ΔAngle (°)'],
+    qaPlotPoseDeltaJump: ['超阈跳变', 'Jump > thr'],
+    qaPlotPoseDeltaThr: ['跳变阈值', 'Jump threshold'],
+    qaPlotPoseDeltaNoJump: ['无超阈跳变', 'No jumps'],
+    qaPlotPoseDeltaJumpBtn: ['跳变 {n} 处', '{n} jump(s)'],
+    qaPlotPoseDeltaMax: ['最大', 'Max'],
+    qaPlotPoseDeltaGap: ['跨 {n} 帧', 'gap {n}f'],
+    qaSpatialAdjStep: ['相邻采样 Δp / Δθ', 'Adj. Step Δp / Δθ'],
     qaSpatial: ['双臂空间轨迹', 'Dual-Arm Trajectory'], qaSpatialTab: ['3D 轨迹', '3D Trajectory'],
     qaSpatialOpen: ['展开 3D 轨迹', 'Show 3D'], qaSpatialClose: ['收起 3D', 'Hide 3D'],
     qaSpatialReset: ['复位视角', 'Reset view'], qaSpatialLoading: ['加载 3D 舞台…', 'Loading 3D stage…'], qaSpatialUnsupported: ['WebGL 不可用，已切换 2D 投影。', 'WebGL unavailable; 2D fallback active.'],

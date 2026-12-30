@@ -665,24 +665,32 @@
     }
   }
 
-  async function initBoards() {
-    try {
-      const ac = new AbortController();
-      const tm = setTimeout(() => ac.abort(), 1600);
-      const r = await fetch(S.board.apiBase + '/api/boards/ping', { cache: 'no-store', signal: ac.signal });
-      clearTimeout(tm);
-      if (r.ok) {
-        const j = await r.json().catch(() => null);
-        if (j?.ok) {
-          S.board.available = true;
-          renderBoardBar();
-          await refreshBoards(false, { autoPick: true });
-          return;
+  async function initBoards(waitRestore = null) {
+    const candidates = (location.protocol === 'http:' || location.protocol === 'https:')
+      ? ['', 'http://127.0.0.1:4173']
+      : ['http://127.0.0.1:4173'];
+    for (const base of candidates) {
+      try {
+        const ac = new AbortController();
+        const tm = setTimeout(() => ac.abort(), 3000);
+        const r = await fetch(base + '/api/boards/ping', { cache: 'no-store', signal: ac.signal });
+        clearTimeout(tm);
+        if (r.ok) {
+          const j = await r.json().catch(() => null);
+          if (j?.ok) {
+            S.board.apiBase = base;
+            S.board.available = true;
+            renderBoardBar();
+            if (waitRestore) await waitRestore;
+            await refreshBoards(false, { autoPick: true });
+            return true;
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
     S.board.available = false;
     renderBoardBar();
+    return false;
   }
 
   /* ── Sidebar & 3588 QA Strip ───────────────────────────────────────────── */
@@ -1980,7 +1988,14 @@
     boardLocalBtn: () => selectBoard(null),
     boardAddBtn: () => { $('boardHostInput').value = ''; $('boardAliasInput').value = ''; renderManualBoardList(); $('boardConnectDialog').showModal(); $('boardHostInput').focus(); },
     boardConnectClose: () => $('boardConnectDialog').close(),
-    localStatus: () => { if (!S.board.available) toast(t('boardStartHint')); else refreshBoards(true); },
+    localStatus: async () => {
+      if (!S.board.available) {
+        const ok = await initBoards();
+        if (!ok) toast(t('boardStartHint'));
+      } else {
+        refreshBoards(true);
+      }
+    },
     collapseBtn: () => setSidebar($('app').classList.contains('sidebar-closed')),
     langBtn: () => { prefs.lang = prefs.lang === 'zh' ? 'en' : 'zh'; C.storeSet('rdv.lang', prefs.lang); localize(); },
     themeBtn: () => { prefs.theme = prefs.theme === 'light' ? 'dark' : 'light'; C.storeSet('rdv.theme', prefs.theme); updateTheme(); if (S.view === 'analysis') renderLegacyTracks(); },
@@ -2206,5 +2221,7 @@
   });
 
   setSidebar(!narrow.matches); $('layoutSelect').value = prefs.layout; $('syncMode').value = prefs.sync;
-  setPressed($('qaOsdBtn'), prefs.osd); applyBoost(); updateTheme(); localize(); restoreSessions().then(() => initBoards());
+  setPressed($('qaOsdBtn'), prefs.osd); applyBoost(); updateTheme(); localize();
+  const restorePromise = restoreSessions().catch(() => {});
+  initBoards(restorePromise);
 })();

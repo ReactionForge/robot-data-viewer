@@ -113,12 +113,21 @@
     const FMET = { fz: 'qaPlotFz', shear: 'qaPlotShear', fx: 'qaPlotFx', fy: 'qaPlotFy' };
     const PMET = { xyz: 'qaPlotPoseXyz', leftXyz: 'qaPlotPoseLeftXyz', rightXyz: 'qaPlotPoseRightXyz', speed: 'qaPlotPoseSpeed', step: 'qaPlotPoseStep', rel: 'qaPlotPoseRel', leftRpy: 'qaPlotPoseLeftRpy', rightRpy: 'qaPlotPoseRightRpy' };
     const PAXIS = { xyz: 'qaPlotPoseAxisPos', leftXyz: 'qaPlotPoseAxisPos', rightXyz: 'qaPlotPoseAxisPos', speed: 'qaPlotPoseAxisSpd', step: 'qaPlotPoseAxisStep', rel: 'qaPlotPoseAxisRel', leftRpy: 'qaPlotPoseAxisRpy', rightRpy: 'qaPlotPoseAxisRpy' };
-    const GUNIT = { angleDeg: '°', raw: '', angleSpeed: '°/s' }, LABELS = { offsets: 'qaPlotOffsets', sequence: 'qaPlotSequence', grippers: 'qaPlotGrippers', imu: 'qaPlotImu', force: 'qaPlotForce', pose: 'qaPlotPose' };
+    const PDMET = { norm: 'qaPlotPoseDeltaNorm', xyz: 'qaPlotPoseDeltaXyz', left: 'qaPlotPoseDeltaLeft', right: 'qaPlotPoseDeltaRight', rot: 'qaPlotPoseDeltaRot' };
+    const PDAXIS = { norm: 'qaPlotPoseDeltaAxisMm', xyz: 'qaPlotPoseDeltaAxisMm', left: 'qaPlotPoseDeltaAxisMm', right: 'qaPlotPoseDeltaAxisMm', rot: 'qaPlotPoseDeltaAxisDeg' };
+    const GUNIT = { angleDeg: '°', raw: '', angleSpeed: '°/s' }, LABELS = { offsets: 'qaPlotOffsets', sequence: 'qaPlotSequence', grippers: 'qaPlotGrippers', imu: 'qaPlotImu', force: 'qaPlotForce', pose: 'qaPlotPose', poseDelta: 'qaPlotPoseDelta' };
     const root = el('div', { class: 'qa-plots' }), shell = $('mediaWorkspace'), videoPane = $('cameraView'), handle = $('linkedHandle');
     let ratio = clamp(Number(C.storeGet('rdv.linked.ratio', 75)) || 75, 25, 75);
     const selections = { linked: new Set(['offsets', 'grippers']), analysis: new Set(Object.keys(LABELS)) };
-    const hidden = { offsets: new Set(), sequence: new Set(), grippers: new Set(), imu: new Set(), force: new Set(), pose: new Set() };
-    let viewport = null, active = [], legacy = null, grip = 'angleDeg', forceMetric = 'fz', poseMetric = 'xyz', imuMode = 'accel', gripFull = false, env = true, hover = false, zoomMode = false;
+    const hidden = { offsets: new Set(), sequence: new Set(), grippers: new Set(), imu: new Set(), force: new Set(), pose: new Set(), poseDelta: new Set() };
+    let viewport = null, active = [], legacy = null, grip = 'angleDeg', forceMetric = 'fz', poseMetric = 'xyz', poseDeltaMetric = 'norm', poseJumpMm = 50, poseJumpDeg = 15, imuMode = 'accel', gripFull = false, env = true, hover = false, zoomMode = false;
+    const poseDeltaCache = new WeakMap();
+    const getPoseDelta = d => {
+      if (!d || !global.NeoteSpatialMath?.computePoseAdjacentDelta) return null;
+      let c = poseDeltaCache.get(d);
+      if (!c) { c = global.NeoteSpatialMath.computePoseAdjacentDelta(d); poseDeltaCache.set(d, c); }
+      return c;
+    };
     const hasPoseData = d => Boolean(d?.poseTrace?.left?.min || d?.poseTrace?.right?.min);
     const resolvePlotPoseData = () => {
       const d = app.dataset(), csvD = app.session()?.csvPoseDataset || null;
@@ -147,7 +156,22 @@
     handle.addEventListener('lostpointercapture', () => { dragId = -1; C.storeSet('rdv.linked.ratio', String(ratio)); });
     handle.addEventListener('keydown', e => { if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return; e.preventDefault(); ratio = clamp(ratio + (e.key === 'ArrowUp' ? -4 : 4), 25, 75); layout(); C.storeSet('rdv.linked.ratio', String(ratio)); });
 
-    const destroyManifest = () => { for (const v of active) { if (v.resizeRaf) cancelAnimationFrame(v.resizeRaf); if (v.tipRaf) cancelAnimationFrame(v.tipRaf); v.resize.disconnect(); v.plot.destroy(); if (v.tracks) v.tracks.canvas.width = v.tracks.canvas.height = 0; } active = []; root.replaceChildren(); };
+    const disposeView = v => { if (!v) return; if (v.resizeRaf) cancelAnimationFrame(v.resizeRaf); if (v.tipRaf) cancelAnimationFrame(v.tipRaf); v.resize.disconnect(); v.plot.destroy(); if (v.tracks) v.tracks.canvas.width = v.tracks.canvas.height = 0; };
+    const destroyManifest = () => { for (const v of active) disposeView(v); active = []; root.replaceChildren(); };
+    const scrollHost = () => (app.view() === 'linked' ? $('linkedPane') : $('mainScroll'));
+    function withScrollPin(fn) {
+      const sc = scrollHost();
+      const top = sc ? sc.scrollTop : 0;
+      const prevH = root.offsetHeight;
+      if (prevH > 0) root.style.minHeight = prevH + 'px';
+      try { fn(); } finally {
+        root.style.minHeight = '';
+        if (sc) {
+          sc.scrollTop = top;
+          requestAnimationFrame(() => { if (Math.abs(sc.scrollTop - top) > 1) sc.scrollTop = top; });
+        }
+      }
+    }
     const destroyLegacy = () => { if (legacy) { if (legacy.resizeRaf) cancelAnimationFrame(legacy.resizeRaf); if (legacy.tipRaf) cancelAnimationFrame(legacy.tipRaf); legacy.resize.disconnect(); legacy.plot.destroy(); legacy = null; } $('plot').replaceChildren(); };
     const curRange = () => viewport || { min: 0, max: Math.max(1e-3, app.session()?.qa?.duration || app.session()?.csvPoseDataset?.summary?.duration || app.duration() || 1) };
 
@@ -241,6 +265,65 @@
         }
         return [];
       }
+      if (kind === 'poseDelta') {
+        if (!hasPoseData(d)) return [];
+        const pd = getPoseDelta(d);
+        if (!pd) return [];
+        const hasL = Boolean(d.poseTrace?.left?.min), hasR = Boolean(d.poseTrace?.right?.min);
+        const lName = t('qaPlotPoseLeftArm'), rName = t('qaPlotPoseRightArm');
+        const axisCols = ['#e06c65', '#4bb87c', '#589be6'];
+        const dualCols = { left: ['#2eb88a', '#4da3ff', '#78d6c6'], right: ['#e07b53', '#e6b34d', '#c57be8'] };
+        if (poseDeltaMetric === 'norm') {
+          const out = [];
+          if (hasL) out.push(at(`${lName} ‖Δp‖`, 'ld_norm', pd.left.stepMm, { unit: 'mm', digits: 1, color: '#2eb88a' }));
+          if (hasR) out.push(at(`${rName} ‖Δp‖`, 'rd_norm', pd.right.stepMm, { unit: 'mm', digits: 1, color: '#e07b53' }));
+          out.push(at(t('qaPlotPoseDeltaJump'), 'pd_jump', i => {
+            let mx = NaN;
+            if (hasL && pd.left.stepMm[i] >= poseJumpMm) mx = pd.left.stepMm[i];
+            if (hasR && pd.right.stepMm[i] >= poseJumpMm && !(mx >= pd.right.stepMm[i])) mx = pd.right.stepMm[i];
+            return mx;
+          }, { points: true, unit: 'mm', digits: 1, color: '#d94e46' }));
+          return out;
+        }
+        if (poseDeltaMetric === 'xyz') {
+          const out = [];
+          if (hasL) {
+            out.push(at(`${lName} ΔX`, 'ld_x', pd.left.dxMm, { unit: 'mm', digits: 1, color: dualCols.left[0] }));
+            out.push(at(`${lName} ΔY`, 'ld_y', pd.left.dyMm, { unit: 'mm', digits: 1, color: dualCols.left[1] }));
+            out.push(at(`${lName} ΔZ`, 'ld_z', pd.left.dzMm, { unit: 'mm', digits: 1, color: dualCols.left[2] }));
+          }
+          if (hasR) {
+            out.push(at(`${rName} ΔX`, 'rd_x', pd.right.dxMm, { unit: 'mm', digits: 1, color: dualCols.right[0] }));
+            out.push(at(`${rName} ΔY`, 'rd_y', pd.right.dyMm, { unit: 'mm', digits: 1, color: dualCols.right[1] }));
+            out.push(at(`${rName} ΔZ`, 'rd_z', pd.right.dzMm, { unit: 'mm', digits: 1, color: dualCols.right[2] }));
+          }
+          return out;
+        }
+        if (poseDeltaMetric === 'left' || poseDeltaMetric === 'right') {
+          const isL = poseDeltaMetric === 'left', ok = isL ? hasL : hasR, sd = isL ? pd.left : pd.right, nm = isL ? lName : rName, px = isL ? 'ld' : 'rd';
+          if (!ok) return [];
+          return [
+            at(`${nm} ΔX`, `${px}_sx`, sd.dxMm, { unit: 'mm', digits: 1, color: axisCols[0] }),
+            at(`${nm} ΔY`, `${px}_sy`, sd.dyMm, { unit: 'mm', digits: 1, color: axisCols[1] }),
+            at(`${nm} ΔZ`, `${px}_sz`, sd.dzMm, { unit: 'mm', digits: 1, color: axisCols[2] }),
+            at(`${nm} ‖Δp‖`, `${px}_sn`, sd.stepMm, { unit: 'mm', digits: 1, color: '#e6b34d', thick: true }),
+            at(t('qaPlotPoseDeltaJump'), `${px}_sj`, i => sd.stepMm[i] >= poseJumpMm ? sd.stepMm[i] : NaN, { points: true, unit: 'mm', digits: 1, color: '#d94e46' })
+          ];
+        }
+        if (poseDeltaMetric === 'rot') {
+          const out = [];
+          if (hasL) out.push(at(`${lName} Δθ`, 'ld_rot', pd.left.rotDeg, { unit: '°', digits: 1, color: '#2eb88a' }));
+          if (hasR) out.push(at(`${rName} Δθ`, 'rd_rot', pd.right.rotDeg, { unit: '°', digits: 1, color: '#e07b53' }));
+          out.push(at(t('qaPlotPoseDeltaJump'), 'pd_rjump', i => {
+            let mx = NaN;
+            if (hasL && pd.left.rotDeg[i] >= poseJumpDeg) mx = pd.left.rotDeg[i];
+            if (hasR && pd.right.rotDeg[i] >= poseJumpDeg && !(mx >= pd.right.rotDeg[i])) mx = pd.right.rotDeg[i];
+            return mx;
+          }, { points: true, unit: '°', digits: 1, color: '#d94e46' }));
+          return out;
+        }
+        return [];
+      }
       if (imuMode === 'dt') return [
         at(t('qaPlotLeft'), 'leftDt', l.dtMs, { unit: 'ms' }), at(t('qaPlotRight'), 'rightDt', r.dtMs, { unit: 'ms' }), at('IMU', 'imuDt', d.imu.dtMs, { unit: 'ms' }),
         at('gap', 'gapExceeded', i => { let mx = -1; for (const x of [l, r, d.imu]) if (x.flags[i] & S.GAP) mx = Math.max(mx, Number.isFinite(x.dtMs[i]) ? x.dtMs[i] : 0); return mx >= 0 ? mx : NaN; }, { points: true, color: '#d94e46' })
@@ -330,28 +413,87 @@
       return view;
     }
 
-    function makePlot(kind, data) {
+    function rerenderPlot(kind, data) {
+      const oldCard = root.querySelector(`section.qa-plot-card[data-plot="${kind}"]`);
+      if (!oldCard) { render(); return; }
+      withScrollPin(() => {
+        const idx = active.findIndex(v => v.kind === kind);
+        if (idx >= 0) { disposeView(active[idx]); active.splice(idx, 1); }
+        const next = makePlot(kind, data, oldCard);
+        if (next) active.push(next);
+        moveCursors(app.clock.current);
+      });
+    }
+
+    function makePlot(kind, data, replaceNode = null) {
       const card = el('section', { class: 'panel qa-plot-card', dataset: { plot: kind } });
       const head = el('header', {}, el('h3', { text: t(LABELS[kind]) }));
       const addB = (lbl, fn, pr) => { const b = el('button', { type: 'button', class: 'btn', text: t(lbl), on: { click: fn } }); if (pr !== undefined) setPressed(b, pr); head.append(b); };
-      if (kind === 'offsets') addB('qaPlotSpan', () => { env = !env; render(); }, env);
+      if (kind === 'offsets') addB('qaPlotSpan', () => { env = !env; rerenderPlot(kind, data); }, env);
       if (kind === 'grippers') {
-        addB(gripFull ? 'qaPlotCompact' : 'qaPlotFull', () => { gripFull = !gripFull; render(); });
-        const sel = el('select', { on: { change: e => { grip = e.target.value; render(); } } }, ...Object.entries(GMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
+        addB(gripFull ? 'qaPlotCompact' : 'qaPlotFull', () => { gripFull = !gripFull; rerenderPlot(kind, data); });
+        const sel = el('select', { on: { change: e => { grip = e.target.value; rerenderPlot(kind, data); } } }, ...Object.entries(GMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
         sel.value = grip; describe(sel, t('qaPlotGrippers')); head.append(sel);
       }
-      if (kind === 'imu') for (const [m, l] of [['accel', 'qaPlotAccel'], ['gyro', 'qaPlotGyro'], ['dt', 'qaPlotDt']]) addB(l, () => { imuMode = m; render(); }, imuMode === m);
+      if (kind === 'imu') for (const [m, l] of [['accel', 'qaPlotAccel'], ['gyro', 'qaPlotGyro'], ['dt', 'qaPlotDt']]) addB(l, () => { imuMode = m; rerenderPlot(kind, data); }, imuMode === m);
       if (kind === 'force') {
-        const sel = el('select', { on: { change: e => { forceMetric = e.target.value; render(); } } }, ...Object.entries(FMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
+        const sel = el('select', { on: { change: e => { forceMetric = e.target.value; rerenderPlot(kind, data); } } }, ...Object.entries(FMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
         sel.value = forceMetric; describe(sel, t('qaPlotForce')); head.append(sel);
       }
       if (kind === 'pose') {
-        const sel = el('select', { on: { change: e => { poseMetric = e.target.value; render(); } } }, ...Object.entries(PMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
+        const sel = el('select', { on: { change: e => { poseMetric = e.target.value; rerenderPlot(kind, data); } } }, ...Object.entries(PMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
         sel.value = poseMetric; describe(sel, t('qaPlotPose')); head.append(sel);
       }
+      if (kind === 'poseDelta') {
+        const pd = getPoseDelta(data);
+        const fi = global.NeoteSpatialMath?.resolveFrameInfo?.(app.session(), data);
+        const titleBox = el('div', { class: 'qa-plot-head-main' }, head.firstChild);
+        if (fi?.openxr) titleBox.append(el('span', { class: 'traj-pill is-pico', text: 'PICO' }));
+        head.prepend(titleBox);
+        const tools = el('div', { class: 'qa-plot-head-tools' });
+        if (pd && hasPoseData(data)) {
+          const isRot = poseDeltaMetric === 'rot';
+          const useL = Boolean(data.poseTrace?.left?.min) && poseDeltaMetric !== 'right';
+          const useR = Boolean(data.poseTrace?.right?.min) && poseDeltaMetric !== 'left';
+          const info = global.NeoteSpatialMath.collectPoseJumpFrames(pd, { mode: poseDeltaMetric, thresholdMm: poseJumpMm, thresholdDeg: poseJumpDeg, useLeft: useL, useRight: useR });
+          const unit = isRot ? '°' : ' mm';
+          const parts = [];
+          if (Number.isFinite(info.maxLeft)) parts.push(t('qaPlotPoseLeftArm') + ' ' + number(info.maxLeft, 1) + unit);
+          if (Number.isFinite(info.maxRight)) parts.push(t('qaPlotPoseRightArm') + ' ' + number(info.maxRight, 1) + unit);
+          if (parts.length) tools.append(el('span', { class: 'qa-pose-delta-stat', text: t('qaPlotPoseDeltaMax') + ' ' + parts.join(' · ') }));
+          if (info.frames.length) {
+            tools.append(el('button', {
+              type: 'button',
+              class: 'btn qa-jump-btn',
+              text: t('qaPlotPoseDeltaJumpBtn', { n: info.frames.length }),
+              on: {
+                click: () => {
+                  const curIdx = data.isCsvFallback ? M.nearest(data, app.clock.current.time + data.timeSec[0]) : app.clock.current.index;
+                  const target = info.frames.find(i => i > curIdx) ?? info.frames[0];
+                  if (data.isCsvFallback) { app.pause(); app.seek(M.mediaTime(data, target)); }
+                  else app.seekFrame(target, { pause: true });
+                }
+              }
+            }));
+          } else {
+            tools.append(el('span', { class: 'qa-pose-delta-ok', text: t('qaPlotPoseDeltaNoJump') }));
+          }
+          const thrOpts = isRot ? [10, 15, 30, 45] : [20, 50, 100, 150];
+          const thrSel = el('select', {
+            on: { change: e => { if (isRot) poseJumpDeg = Number(e.target.value); else poseJumpMm = Number(e.target.value); rerenderPlot(kind, data); } }
+          }, ...thrOpts.map(v => el('option', { value: String(v), text: t('qaPlotPoseDeltaThr') + ' ' + v + (isRot ? '°' : ' mm') })));
+          thrSel.value = String(isRot ? poseJumpDeg : poseJumpMm);
+          describe(thrSel, t('qaPlotPoseDeltaThr'));
+          tools.append(thrSel);
+        }
+        const sel = el('select', { on: { change: e => { poseDeltaMetric = e.target.value; rerenderPlot(kind, data); } } }, ...Object.entries(PDMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
+        sel.value = poseDeltaMetric; describe(sel, t('qaPlotPoseDelta'));
+        tools.append(sel);
+        head.append(tools);
+      }
       if (kind === 'sequence') head.firstChild.textContent += ' · ' + (data.activeCameraKeys || data.cameraKeys).map(k => k + ': Δ=' + (data.expectedSeqStep[k] ?? '—')).join(', ');
-      const chart = el('div', { class: 'qa-plot-surface' }), guide = kind === 'grippers' || kind === 'offsets' || kind === 'force' || kind === 'pose';
-      card.append(head, guide ? el('p', { class: 'qa-plot-caption', text: t(kind === 'grippers' ? 'qaPlotGripperNote' : kind === 'force' ? 'qaPlotForceNote' : kind === 'pose' ? 'qaPlotPoseNote' : 'qaPlotOffsetNote') }) : null, chart);
+      const chart = el('div', { class: 'qa-plot-surface' }), guide = kind === 'grippers' || kind === 'offsets' || kind === 'force' || kind === 'pose' || kind === 'poseDelta';
+      card.append(head, guide ? el('p', { class: 'qa-plot-caption', text: t(kind === 'grippers' ? 'qaPlotGripperNote' : kind === 'force' ? 'qaPlotForceNote' : kind === 'pose' ? 'qaPlotPoseNote' : kind === 'poseDelta' ? 'qaPlotPoseDeltaNote' : 'qaPlotOffsetNote') }) : null, chart);
 
       let tracks = null;
       if (kind === 'grippers') {
@@ -366,19 +508,28 @@
         tracks = { group: el('div', { class: 'qa-gripper-buttons', attrs: { role: 'group', 'aria-label': t('qaPlotButtonTracks') } }, lbls, rails), rails, canvas, cursor };
         card.append(tracks.group, el('p', { class: 'qa-gripper-track-note', text: t('qaPlotButtonTracks') }));
       }
-      root.append(card);
+      if (replaceNode && replaceNode.parentNode) replaceNode.replaceWith(card);
+      else root.append(card);
 
       const lines = models(kind, data), axis = axisStyle(), thr = app.thresholds(), warnRef = app.session()?.qa?.effectiveWarnMs ?? thr.warnMs, safe = (v, fb) => Number.isFinite(v) ? v : fb;
-      if ((kind === 'force' || kind === 'pose') && !lines.length) {
-        chart.append(el('p', { class: 'qa-plot-empty', text: t(kind === 'pose' ? 'qaPlotPoseEmpty' : 'qaForceEmpty') }));
+      if ((kind === 'force' || kind === 'pose' || kind === 'poseDelta') && !lines.length) {
+        chart.append(el('p', { class: 'qa-plot-empty', text: t(kind === 'force' ? 'qaForceEmpty' : 'qaPlotPoseEmpty') }));
         return null;
       }
-      const refs = kind === 'offsets' ? [-warnRef, warnRef] : kind === 'imu' ? (imuMode === 'dt' ? [thr.gripperMs, thr.imuMs] : [imuMode === 'accel' ? 1 : 0]) : (kind === 'force' || kind === 'pose') ? [0] : [];
+      const refs = kind === 'offsets' ? [-warnRef, warnRef]
+        : kind === 'imu' ? (imuMode === 'dt' ? [thr.gripperMs, thr.imuMs] : [imuMode === 'accel' ? 1 : 0])
+        : (kind === 'force' || kind === 'pose') ? [0]
+        : kind === 'poseDelta' ? (poseDeltaMetric === 'norm' ? [poseJumpMm] : poseDeltaMetric === 'rot' ? [poseJumpDeg] : [0, -poseJumpMm, poseJumpMm])
+        : [];
       const y = { auto: true };
       if (kind === 'offsets') y.range = (_, lo, hi) => [Math.min(-warnRef * 1.1, safe(lo, 0)), Math.max(warnRef * 1.1, safe(hi, 0))];
       if (kind === 'grippers' && gripFull && grip === 'angleDeg') y.range = (_, lo, hi) => [0, Math.max(60, safe(hi, 60))];
       if (kind === 'imu' && imuMode !== 'dt') y.range = (_, lo, hi) => { const rf = imuMode === 'accel' ? 1 : 0, a = Math.min(rf, safe(lo, rf)), b = Math.max(rf, safe(hi, rf)), p = (b - a || 1) * 0.05; return [a - p, b + p]; };
       if (kind === 'imu' && imuMode === 'dt') y.range = (_, lo, hi) => [Math.min(0, safe(lo, 0)), Math.max(thr.gripperMs, thr.imuMs, safe(hi, 0)) * 1.1];
+      if (kind === 'poseDelta' && (poseDeltaMetric === 'norm' || poseDeltaMetric === 'rot')) {
+        const refThr = poseDeltaMetric === 'rot' ? poseJumpDeg : poseJumpMm;
+        y.range = (_, lo, hi) => [0, Math.max(refThr * 1.15, safe(hi, refThr) * 1.08)];
+      }
 
       const trackBg = axis.grid.stroke;
       const drawBtns = pl => {
@@ -401,7 +552,7 @@
         scales: { x: { time: false }, y },
         axes: [
           { ...axis, size: 36, gap: 6, ...(guide ? { label: t('qaPlotTimeAxis'), labelSize: 16 } : {}), values: (_, ts) => ts.map(v => number(v, 3) + (guide ? '' : ' s')) },
-          { ...axis, size: 48, ...(guide ? { label: t(kind === 'offsets' ? 'qaPlotOffsetAxis' : kind === 'force' ? FMET[forceMetric] : kind === 'pose' ? PAXIS[poseMetric] : GMET[grip]), labelSize: 18 } : kind === 'imu' ? { label: t(imuMode === 'accel' ? 'qaPlotAccel' : imuMode === 'gyro' ? 'qaPlotGyro' : 'qaPlotDt'), labelSize: 18 } : {}) }
+          { ...axis, size: 48, ...(guide ? { label: t(kind === 'offsets' ? 'qaPlotOffsetAxis' : kind === 'force' ? FMET[forceMetric] : kind === 'pose' ? PAXIS[poseMetric] : kind === 'poseDelta' ? PDAXIS[poseDeltaMetric] : GMET[grip]), labelSize: 18 } : kind === 'imu' ? { label: t(imuMode === 'accel' ? 'qaPlotAccel' : imuMode === 'gyro' ? 'qaPlotGyro' : 'qaPlotDt'), labelSize: 18 } : {}) }
         ],
         series: [{}, ...lines.map((l, i) => ({ label: l.name, stroke: l.color || COLORS[i % COLORS.length], width: l.points ? 0 : l.thick ? 2.5 : 1.4, show: !hidden[kind].has(l.key), dash: l.dash, paths: l.points ? () => null : undefined, points: l.points ? { show: true, size: 7, fill: l.color, stroke: l.color } : { show: false } }))],
         hooks: { drawAxes: [inst => drawRefs(inst, refs)], ...(tracks ? { draw: [drawBtns] } : {}) }
@@ -420,12 +571,24 @@
             const raw = app.clock.raw(idx);
             tip.textContent = '#' + data.frameIndex[idx] + ' · ' + timeText(M.mediaTime(data, idx), 3) + '\n' + (data.activeCameraKeys || data.cameraKeys).map(k => { const r = raw?.cameras?.[k]; return k + ' seq ' + (r?.sequence ?? '—') + ' Δ ' + (data.camDeltaValid[k][idx] ? data.camDeltaSeq[k][idx] : '—') + (r?.reason ? ' · ' + r.reason : ''); }).join('\n');
           } else {
-            tip.textContent = '#' + data.frameIndex[idx] + ' · ' + timeText(M.mediaTime(data, idx), 3) + '\n' + lines.filter((_, i) => view.plot.series[i + 1].show).map(l => { const v = l.values(idx); return l.name + '  ' + (Number.isFinite(v) ? number(v, 3) + (l.unit ? ' ' + l.unit : '') : '—'); }).join('\n');
+            let hdr = '#' + data.frameIndex[idx] + ' · ' + timeText(M.mediaTime(data, idx), 3);
+            if (kind === 'poseDelta') {
+              const pd = getPoseDelta(data);
+              if (pd) {
+                const gapL = pd.left.frameGap[idx], gapR = pd.right.frameGap[idx];
+                const dtL = pd.left.dtMs[idx], dtR = pd.right.dtMs[idx];
+                const dtVal = Number.isFinite(dtL) ? dtL : dtR;
+                const gapMax = Math.max(gapL || 0, gapR || 0);
+                if (Number.isFinite(dtVal)) hdr += ' · Δt ' + number(dtVal, 1) + ' ms';
+                if (gapMax > 1) hdr += ' · ' + t('qaPlotPoseDeltaGap', { n: gapMax });
+              }
+            }
+            tip.textContent = hdr + '\n' + lines.filter((_, i) => view.plot.series[i + 1].show).map(l => { const v = l.values(idx); return l.name + '  ' + (Number.isFinite(v) ? number(v, l.digits ?? 3) + (l.unit ? ' ' + l.unit : '') : '—'); }).join('\n');
           }
           return idx;
         }, tracks);
       view.plot.setScale('x', curRange());
-      Object.assign(view, { data, lines, kind });
+      Object.assign(view, { data, lines, kind, card });
 
       const leg = el('div', { class: 'qa-read-legend', attrs: { role: 'group', 'aria-label': t('qaPlotSeries') } });
       lines.forEach((l, i) => {
@@ -437,7 +600,11 @@
         leg.append(it);
       });
       if (refs.length && kind !== 'force' && kind !== 'pose') {
-        const n = el('span', { class: 'qa-legend-item qa-legend-reference', dataset: { stroke: 'dashed' }, text: kind === 'offsets' ? '±' + warnRef + ' ms ' + t('qaWarnRef') : imuMode === 'dt' ? t('qaGripThreshold') + ' ' + thr.gripperMs + ' · ' + t('qaImuThreshold') + ' ' + thr.imuMs + ' ms' : imuMode === 'accel' ? '1.0 g ' + t('qaAccelRef') : '0 °/s ' + t('qaGyroRef') });
+        const refTxt = kind === 'offsets' ? '±' + warnRef + ' ms ' + t('qaWarnRef')
+          : kind === 'poseDelta' ? (poseDeltaMetric === 'norm' ? t('qaPlotPoseDeltaThr') + ' ' + poseJumpMm + ' mm' : poseDeltaMetric === 'rot' ? t('qaPlotPoseDeltaThr') + ' ' + poseJumpDeg + '°' : t('qaPlotPoseDeltaThr') + ' ±' + poseJumpMm + ' mm')
+          : imuMode === 'dt' ? t('qaGripThreshold') + ' ' + thr.gripperMs + ' · ' + t('qaImuThreshold') + ' ' + thr.imuMs + ' ms'
+          : imuMode === 'accel' ? '1.0 g ' + t('qaAccelRef') : '0 °/s ' + t('qaGyroRef');
+        const n = el('span', { class: 'qa-legend-item qa-legend-reference', dataset: { stroke: 'dashed' }, text: refTxt });
         n.style.setProperty('--series-color', '#a78351'); leg.append(n);
       }
       chart.before(leg);
@@ -497,8 +664,7 @@
         const pd = resolvePlotPoseData();
         if (!hasPoseData(pd) || !global.uPlot) { root.remove(); return; }
         $('spatialPlotMount').append(root);
-        const v = makePlot('pose', pd);
-        if (v) active = [v];
+        active = [makePlot('pose', pd), makePlot('poseDelta', pd)].filter(Boolean);
         moveCursors(app.clock.current);
         return;
       }
@@ -506,8 +672,7 @@
       const d = app.dataset(), pd = resolvePlotPoseData();
       if (!d || !global.uPlot) {
         if (view === 'analysis' && hasPoseData(pd) && global.uPlot) {
-          const v = makePlot('pose', pd);
-          if (v) active = [v];
+          active = [makePlot('pose', pd), makePlot('poseDelta', pd)].filter(Boolean);
           moveCursors(app.clock.current);
           return;
         }
@@ -516,13 +681,13 @@
         return;
       }
       const bar = el('div', { class: 'qa-plot-controls' }), set = selections[view];
-      for (const k of Object.keys(LABELS)) { const cb = el('input', { type: 'checkbox', checked: set.has(k), on: { change: () => { cb.checked ? set.add(k) : set.delete(k); render(); } } }); bar.append(el('label', {}, cb, t(LABELS[k]))); }
+      for (const k of Object.keys(LABELS)) { const cb = el('input', { type: 'checkbox', checked: set.has(k), on: { change: () => { cb.checked ? set.add(k) : set.delete(k); withScrollPin(render); } } }); bar.append(el('label', {}, cb, t(LABELS[k]))); }
       const hb = el('button', { type: 'button', class: 'btn', text: t('qaPlotHover'), on: { click: () => { hover = !hover; setPressed(hb, hover); } } });
       const zb = el('button', { type: 'button', class: 'btn', text: t('qaPlotZoom'), on: { click: () => { zoomMode = !zoomMode; setPressed(zb, zoomMode); } } });
       setPressed(hb, hover); setPressed(zb, zoomMode);
       bar.append(hb, zb, el('button', { type: 'button', class: 'btn', text: t('qaPlotReset'), on: { click: () => setZoom(null) } }), el('small', { text: t('qaPlotHelp') }));
       root.append(bar);
-      if (set.size) active = Object.keys(LABELS).filter(k => set.has(k)).map(k => makePlot(k, k === 'pose' ? pd : d)).filter(Boolean);
+      if (set.size) active = Object.keys(LABELS).filter(k => set.has(k)).map(k => makePlot(k, (k === 'pose' || k === 'poseDelta') ? pd : d)).filter(Boolean);
       else root.append(el('p', { class: 'panel qa-plot-empty', text: t('qaPlotChoose') }));
       moveCursors(app.clock.current);
     }
@@ -1019,7 +1184,11 @@
         if (qa.poseEnabled) {
           diag.append(el('div', { text: (app.lang() === 'zh' ? '最大步长: ' : 'Max step: ') + number(qa.maxPoseStepM, 3) + ' m' }));
           if (qa.count?.poseDr) diag.append(el('div', { text: 'IMU-DR: ' + qa.count.poseDr }));
-          if (qa.poseJumpCount) diag.append(el('button', { class: 'btn', text: (app.lang() === 'zh' ? 'Pose 跳变' : 'Pose jump') + ' (' + qa.poseJumpCount + ')', on: { click: () => app.seekFrame(qa.poseJumpFrames.find(i => i > app.clock.current.index) ?? qa.poseJumpFrames[0]) } }));
+          if (qa.poseJumpCount) diag.append(el('button', { class: 'btn', text: (app.lang() === 'zh' ? 'Pose 跳变' : 'Pose jump') + ' (' + qa.poseJumpCount + ')', on: { click: () => {
+            const cur = d?.isCsvFallback ? M.nearest(d, app.clock.current.time + d.timeSec[0]) : app.clock.current.index;
+            const target = qa.poseJumpFrames.find(i => i > cur) ?? qa.poseJumpFrames[0];
+            if (d?.isCsvFallback) { app.pause(); app.seek(M.mediaTime(d, target)); } else app.seekFrame(target);
+          } } }));
           if (qa.count?.poseMissing) diag.append(el('strong', { text: t('qaSpatialNoPose') }));
           for (const sd of ['left', 'right']) {
             const en = sd === 'left' ? qa.poseLeftEnabled : qa.poseRightEnabled;

@@ -131,12 +131,62 @@ test('parsePoseCsvDataset parses 3588 tracker CSV and raw PICO CSV', () => {
     'receipt_ns,status,x,y,z,qx,qy,qz,qw',
     '1000000000,stale,9,9,9,0,0,0,1',
     '1050000000,pose,0.2,1.1,-0.3,0,0,0,1',
-    '1150000000,pose,0.2,1.1,-0.4,0,0,0,1'
+    '1150000000,pose,0.2,1.1,-0.4,0,0,0,1',
+    '1200000000,pose,0.5,1.1,-0.4,0,0,0,1'
   ].join('\n');
   const pds = C.parsePoseCsvDataset(picoCsv, null, 10);
   assert.equal(pds.isPicoPose, true);
-  assert.equal(pds.timeSec.length, 2);
+  assert.equal(pds.timeSec.length, 3);
   assert.ok(Math.abs(pds.pose.left.cumulativeM[1] - 0.1) < 1e-5);
+  assert.ok(Math.abs(pds.summary.maxPoseStepM - 0.3) < 1e-5);
+  assert.equal(pds.summary.poseJumpCount, 1);
+  assert.deepEqual(pds.summary.poseJumpFrames, [2]);
+});
+
+test('computePoseAdjacentDelta detects PICO position/rotation jumps across gaps and ignores quaternion sign flips', async () => {
+  assert.ok(Math.abs(SM.quatAngleDegWxyz([1, 0, 0, 0], [-1, 0, 0, 0])) < 1e-6);
+  assert.ok(Math.abs(SM.quatAngleDegWxyz([1, 0, 0, 0], [Math.SQRT1_2, 0, 0, Math.SQRT1_2]) - 90) < 1e-5);
+
+  const deg30 = 30 * Math.PI / 180;
+  const q30 = [Math.cos(deg30 / 2), 0, 0, Math.sin(deg30 / 2)];
+  const mk = (i, posL, qL, hasL = true) => ({
+    frame_index: i, nominal_pts_us: i * 33333, sensor_target_monotonic_ns: String(1000000000 + i * 33333333),
+    camera_group_valid: true, sync_quality: { raw_span_ns: 200000, within_10ms: true, hardware_trigger_verified: true },
+    cameras: { 'ego.camera': { sequence: i, raw_ns: String(1000000000 + i * 33333333), pts_us: i * 33333, video_frame_index: i } },
+    grippers: { umi_left: { angle_deg: 20, valid: true }, umi_right: { angle_deg: 20, valid: true } },
+    imu: { accel_g: [0, 0, 1], gyro_dps: [0, 0, 0], valid: true },
+    poses: {
+      tracker_left: hasL ? { name: 'tracker:PICO_CONTROLLER_LEFT', pos: posL, rot_wxyz: qL, valid: true, tracking_mode: 'pico_pose' } : null,
+      tracker_right: { name: 'tracker:PICO_CONTROLLER_RIGHT', pos: [0, 0.3, 0], rot_wxyz: [1, 0, 0, 0], valid: true, tracking_mode: 'pico_pose' }
+    }
+  });
+  const rows = [
+    mk(0, [0, 0, 0], [1, 0, 0, 0]),
+    mk(1, [0.01, 0, 0], [-1, 0, 0, 0]),       // 10mm step + double-cover sign flip (0 deg rotation)
+    mk(2, [0, 0, 0], [1, 0, 0, 0], false),   // dropped sample
+    mk(3, [0.11, 0, 0], q30),                // 100mm jump across 1-frame gap + 30 deg rotation jump
+    mk(4, [0.12, 0.01, 0], q30)              // normal ~14.1mm step, 0 deg rotation
+  ];
+  const { dataset } = await analyze(rows);
+  const delta = SM.computePoseAdjacentDelta(dataset);
+  assert.ok(Number.isNaN(delta.left.stepMm[0]));
+  assert.ok(Math.abs(delta.left.stepMm[1] - 10) < 1e-3);
+  assert.ok(Math.abs(delta.left.rotDeg[1]) < 1e-4, 'quaternion sign flip must not trigger rotation jump');
+  assert.equal(delta.left.frameGap[1], 1);
+  assert.ok(Number.isNaN(delta.left.stepMm[2]));
+  assert.ok(Math.abs(delta.left.stepMm[3] - 100) < 1e-3);
+  assert.ok(Math.abs(delta.left.dxMm[3] - 100) < 1e-3);
+  assert.ok(Math.abs(delta.left.rotDeg[3] - 30) < 1e-3);
+  assert.equal(delta.left.frameGap[3], 2);
+  assert.ok(Math.abs(delta.left.dtMs[3] - 66.667) < 0.2);
+
+  const posJumps = SM.collectPoseJumpFrames(delta, { mode: 'norm', thresholdMm: 50 });
+  assert.deepEqual(posJumps.frames, [3]);
+  assert.ok(Math.abs(posJumps.maxLeft - 100) < 1e-3);
+
+  const rotJumps = SM.collectPoseJumpFrames(delta, { mode: 'rot', thresholdDeg: 15 });
+  assert.deepEqual(rotJumps.frames, [3]);
+  assert.ok(Math.abs(rotJumps.maxLeft - 30) < 1e-3);
 });
 
 test('offline HTC Vive Tracker 3.0 mesh decodes cleanly and UMI mesh tags articulated jaws', () => {

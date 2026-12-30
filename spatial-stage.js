@@ -237,6 +237,7 @@
           quat: mkRow(t('qaSpatialQuatWxyz')),
           euler: mkRow(t('qaSpatialEuler')),
           speed: mkRow(t('qaSpatialSpeed')),
+          step: mkRow(t('qaSpatialAdjStep')),
           grip: mkRow(side === 'left' ? t('qaLeftGripName') : t('qaRightGripName'))
         };
         card.append(h, dl);
@@ -258,7 +259,14 @@
     }
     host.append(wrapper);
 
+    const deltaCache = new WeakMap();
     function getData() { return opts.getDataset ? opts.getDataset() : app.dataset(); }
+    function getDelta(d) {
+      if (!d || !SM.computePoseAdjacentDelta) return null;
+      let c = deltaCache.get(d);
+      if (!c) { c = SM.computePoseAdjacentDelta(d); deltaCache.set(d, c); }
+      return c;
+    }
     function getFrameInfo() { return SM.resolveFrameInfo(app.session(), getData(), st.providerOverride); }
     function ensureWebGL() {
       if (st.webglFailed) return null;
@@ -360,6 +368,7 @@
       if (!showTelemetry) return;
 
       const curPos = { left: null, right: null }, curQuat = { left: null, right: null };
+      const delta = getDelta(d);
       for (const s of SIDES) {
         const tc = teleCards[s], valid = okIdx && d?.poseValidMask?.[s]?.[idx] === 1;
         const p = d?.pose?.[s], g = d?.grippers?.[s === 'left' ? 'umi_left' : 'umi_right'];
@@ -376,10 +385,20 @@
           tc.rows.quat.textContent = qWxyz ? qWxyz.map(v => v.toFixed(3)).join('   ') : '—';
           tc.rows.euler.textContent = eul ? eul.map(v => v.toFixed(1)).join(' / ') : '—';
           tc.rows.speed.textContent = spd + '  ·  ' + distAt(s).toFixed(2) + ' m';
+          const sd = delta?.[s], stMm = sd?.stepMm?.[idx], rDeg = sd?.rotDeg?.[idx], gap = sd?.frameGap?.[idx] || 0;
+          if (Number.isFinite(stMm)) {
+            const gapTag = gap > 1 ? ` (×${gap})` : '';
+            tc.rows.step.textContent = stMm.toFixed(1) + ' mm' + gapTag + (Number.isFinite(rDeg) ? '  ·  ' + rDeg.toFixed(1) + '°' : '');
+            tc.rows.step.classList.toggle('is-warn', stMm >= 50 || (Number.isFinite(rDeg) && rDeg >= 15));
+          } else {
+            tc.rows.step.textContent = '—';
+            tc.rows.step.classList.remove('is-warn');
+          }
         } else {
           tc.badge.textContent = t('qaSpatialOffline');
           tc.badge.className = 'traj-arm-pill is-muted';
-          tc.rows.xyz.textContent = tc.rows.quat.textContent = tc.rows.euler.textContent = '—';
+          tc.rows.xyz.textContent = tc.rows.quat.textContent = tc.rows.euler.textContent = tc.rows.step.textContent = '—';
+          tc.rows.step.classList.remove('is-warn');
           tc.rows.speed.textContent = '—  ·  ' + distAt(s).toFixed(2) + ' m';
         }
         const ang = okIdx && g?.angleDeg && Number.isFinite(g.angleDeg[idx]) ? g.angleDeg[idx].toFixed(1) + '°' : '—';
@@ -412,12 +431,17 @@
       const i = hit.frameIdx, s = hit.side, o = i * 3, p = d.pose[s].position;
       const spd = d.pose[s].speedMps?.[i], g = d.grippers?.[s === 'left' ? 'umi_left' : 'umi_right'];
       const ang = g?.angleDeg?.[i];
+      const sd = getDelta(d)?.[s], stMm = sd?.stepMm?.[i], rDeg = sd?.rotDeg?.[i], gap = sd?.frameGap?.[i] || 0;
+      const stepLine = Number.isFinite(stMm)
+        ? '\nΔp: ' + stMm.toFixed(1) + ' mm' + (gap > 1 ? ` (×${gap})` : '') + (Number.isFinite(rDeg) ? ' · Δθ: ' + rDeg.toFixed(1) + '°' : '')
+        : '';
       hoverTip.hidden = false;
       hoverTip.textContent = (s === 'left' ? t('qaSpatialLeftShort') : t('qaSpatialRightShort')) +
         ' · #' + d.frameIndex[i] + ' · ' + timeText(d.timeSec[i] - d.timeSec[0], 2) +
         '\nXYZ: ' + p[o].toFixed(3) + ', ' + p[o + 1].toFixed(3) + ', ' + p[o + 2].toFixed(3) + ' m' +
         (Number.isFinite(spd) ? ' · ' + spd.toFixed(2) + ' m/s' : '') +
-        (Number.isFinite(ang) ? ' · ' + ang.toFixed(1) + '°' : '');
+        (Number.isFinite(ang) ? ' · ' + ang.toFixed(1) + '°' : '') +
+        stepLine;
       const tx = clamp(hit.x + 14, 6, Math.max(6, st.w - 220));
       const ty = clamp(hit.y - 46, 6, Math.max(6, st.h - 54));
       hoverTip.style.transform = 'translate(' + Math.round(tx) + 'px,' + Math.round(ty) + 'px)';
