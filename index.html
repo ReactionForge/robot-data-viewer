@@ -31,8 +31,14 @@
     <header class="topbar">
       <button class="icon-btn sidebar-toggle" id="collapseBtn" data-title="sidebarToggle" aria-controls="sidebar" aria-expanded="true"><svg class="icon"><use href="#i-panel"/></svg></button>
       <div class="brand"><div class="logo"><svg class="icon"><use href="#i-robot"/></svg></div><span>NeoteAI Data Viewer</span></div>
+      <div class="board-bar" id="boardBar" hidden>
+        <div class="board-pills" id="boardPills" role="tablist"></div>
+        <button id="boardRefreshBtn" class="icon-btn board-refresh" data-title="boardRefresh" aria-label="Refresh boards">↻</button>
+      </div>
       <div class="top-actions">
-        <span class="local-status"><span class="dot"></span><span data-i18n="offline"></span></span>
+        <span class="local-status" id="localStatus"><span class="dot"></span><span id="localStatusText" data-i18n="offline"></span></span>
+        <button id="boardAddBtn" class="btn board-add-btn" data-i18n="boardAddIp" hidden></button>
+        <button id="boardLocalBtn" class="btn board-local-btn" hidden><svg class="icon"><use href="#i-folder"/></svg><span data-i18n="boardLocalMode"></span></button>
         <button id="langBtn" class="icon-btn language" aria-label="Switch language">EN</button>
         <button id="themeBtn" class="icon-btn" data-title="toggleTheme"><svg class="icon"><use href="#i-moon"/></svg></button>
         <div class="top-divider"></div>
@@ -46,8 +52,15 @@
     </header>
     <div class="body">
       <aside class="sidebar" id="sidebar">
-        <div class="side-heading"><h2 data-i18n="sessions"></h2><span id="recordingCount" class="count">0</span></div>
-        <div class="search-wrap"><svg class="icon"><use href="#i-search"/></svg><input id="searchInput" type="search" data-placeholder="search" data-title="search"></div>
+        <div class="side-heading"><h2 id="sideTitle" data-i18n="sessions"></h2><span id="recordingCount" class="count">0</span></div>
+        <div class="side-search-row">
+          <div class="search-wrap"><svg class="icon"><use href="#i-search"/></svg><input id="searchInput" type="search" data-placeholder="search" data-title="search"></div>
+          <select id="boardSortSelect" class="board-sort-select" hidden>
+            <option value="newest" data-i18n="boardSortNewest"></option>
+            <option value="oldest" data-i18n="boardSortOldest"></option>
+            <option value="duration" data-i18n="boardSortDuration"></option>
+          </select>
+        </div>
         <div id="qaFilters" class="qa-filters" role="group" data-title="qaFilter">
           <button class="active" data-qa-filter="all" aria-pressed="true" data-i18n="qaAll"></button>
           <button data-qa-filter="issues" aria-pressed="false" data-i18n="qaAbnormal"></button>
@@ -91,7 +104,10 @@
           <div class="content session" id="session" hidden>
             <div class="session-heading">
               <div><div id="sessionSource" class="source-name"></div><h1 id="episodeTitle"></h1><div id="episodeId" class="episode-id"></div></div>
-              <button id="removeSessionBtn" class="btn quiet" data-i18n="closeSession"></button>
+              <div class="session-heading-actions">
+                <a id="downloadTarBtn" class="btn" download hidden><svg class="icon"><use href="#i-import"/></svg><span data-i18n="boardDownloadTar"></span></a>
+                <button id="removeSessionBtn" class="btn quiet" data-i18n="closeSession"></button>
+              </div>
             </div>
             <section class="qa-strip" data-title="qaTitle" aria-labelledby="qaTitle">
               <div class="qa-toolbar">
@@ -158,7 +174,7 @@
               <div id="linkedHandle" class="linked-handle" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="cameraView linkedPane" aria-valuemin="25" aria-valuemax="75" aria-valuenow="49" data-title="qaSplitHandle" hidden></div>
               <section id="linkedPane" class="linked-pane" hidden><div id="linkedPlotMount"></div><div id="linkedPoseMount"></div></section>
             </div>
-            <section id="spatialView" hidden><div id="spatialStageMount"></div></section>
+            <section id="spatialView" hidden><div id="spatialStageMount"></div><div id="spatialPlotMount"></div></section>
             <section id="analysisView" hidden>
               <div id="analysisPlotMount"></div><div id="analysisPoseMount"></div>
               <div class="metric-grid">
@@ -267,6 +283,16 @@
     <div id="qaBatchProgress" class="qa-batch-progress" role="status" hidden></div>
     <div class="table-scroll qa-batch-table" tabindex="0" data-title="qaBatch"><table><thead><tr id="qaBatchHeaders"></tr></thead><tbody id="qaBatchRows"></tbody></table></div>
     <p id="qaBatchEmpty" class="qa-batch-empty" data-i18n="qaBatchEmpty"></p>
+  </dialog>
+  <dialog id="boardConnectDialog" class="qa-dialog board-connect-dialog" aria-labelledby="boardConnectTitle">
+    <div class="focus-head"><h2 id="boardConnectTitle" data-i18n="boardConnectTitle"></h2><button type="button" id="boardConnectClose" class="icon-btn" data-title="close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <form id="boardConnectForm" class="board-connect-form">
+      <label class="board-field"><span data-i18n="boardHostLabel"></span><input id="boardHostInput" name="host" type="text" required data-placeholder="boardHostPlaceholder" autocomplete="off"></label>
+      <label class="board-field"><span data-i18n="boardAliasLabel"></span><input id="boardAliasInput" name="alias" type="text" data-placeholder="boardAliasPlaceholder" autocomplete="off"></label>
+      <p class="qa-muted" data-i18n="boardConnectHint"></p>
+      <div class="qa-form-actions"><button type="submit" id="boardConnectSubmit" class="btn primary" data-i18n="boardConnectBtn"></button></div>
+    </form>
+    <div id="boardManualList" class="board-manual-list" hidden></div>
   </dialog>
   <div id="dropOverlay" class="overlay drop-overlay" hidden><div><svg class="icon"><use href="#i-import"/></svg><strong data-i18n="dropTitle"></strong></div></div>
   <div id="loading" class="overlay" hidden><div class="loading-box" role="status"><strong data-i18n="loadingTitle"></strong><div id="loadingFile"></div><progress id="progress" max="1"></progress></div></div>

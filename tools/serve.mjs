@@ -6,6 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createBoardGateway } from './board_gateway.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT) || 4173;
@@ -40,6 +41,7 @@ const MIME = {
 
 const activeJobs = new Map();
 let cachedProbe = null;
+const boardGateway = createBoardGateway();
 
 function pythonCandidates() {
   const isWin = process.platform === 'win32';
@@ -188,9 +190,11 @@ function handleTactileRun(req, res, url) {
   const rawRot = Number(q.get('rotate') || 0) || 0;
   const rotate = [0, 90, 180, 270].includes(((rawRot % 360) + 360) % 360) ? ((rawRot % 360) + 360) % 360 : 0;
   const jobId = (q.get('jobId') || crypto.randomBytes(8).toString('hex')).slice(0, 64);
+  const remoteBoardId = q.get('boardId') || '';
+  const remoteSessionId = q.get('sessionId') || '';
+  const remoteRole = q.get('role') || '';
 
   const tmpPath = path.join(os.tmpdir(), `rdv-tactile-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.mp4`);
-  const ws = fs.createWriteStream(tmpPath);
   let bytes = 0;
   let aborted = false;
   const job = { child: null, tmpPath };
@@ -204,34 +208,7 @@ function handleTactileRun(req, res, url) {
     safeUnlink(tmpPath);
   };
 
-  req.on('aborted', () => {
-    aborted = true;
-    ws.destroy();
-    cleanup();
-  });
-
-  req.on('data', chunk => {
-    if (aborted) return;
-    bytes += chunk.length;
-    if (bytes > MAX_UPLOAD_BYTES) {
-      aborted = true;
-      ws.destroy();
-      cleanup();
-      sendJson(res, 413, { ok: false, error: '视频超过 1 GiB 上限' });
-      req.resume();
-    }
-  });
-
-  ws.on('error', err => {
-    if (aborted) return;
-    aborted = true;
-    cleanup();
-    if (!res.headersSent) sendJson(res, 500, { ok: false, error: `写入临时视频失败: ${err.message}` });
-  });
-
-  req.pipe(ws);
-
-  ws.on('finish', () => {
+  const startPythonInference = () => {
     if (aborted) return;
     if (bytes === 0) {
       cleanup();
@@ -333,12 +310,66 @@ function handleTactileRun(req, res, url) {
       cleanup();
       if (!res.writableEnded) res.end();
     });
+  };
+
+  if (remoteBoardId && remoteSessionId && remoteRole) {
+    req.resume();
+    req.on('aborted', () => { aborted = true; cleanup(); });
+    boardGateway.downloadVideoToFile(remoteBoardId, remoteSessionId, remoteRole, tmpPath).then(n => {
+      bytes = n;
+      startPythonInference();
+    }).catch(err => {
+      if (aborted) return;
+      aborted = true;
+      cleanup();
+      if (!res.headersSent) sendJson(res, 502, { ok: false, error: err.message || String(err) });
+    });
+    return;
+  }
+
+  const ws = fs.createWriteStream(tmpPath);
+
+  req.on('aborted', () => {
+    aborted = true;
+    ws.destroy();
+    cleanup();
   });
+
+  req.on('data', chunk => {
+    if (aborted) return;
+    bytes += chunk.length;
+    if (bytes > MAX_UPLOAD_BYTES) {
+      aborted = true;
+      ws.destroy();
+      cleanup();
+      sendJson(res, 413, { ok: false, error: '视频超过 1 GiB 上限' });
+      req.resume();
+    }
+  });
+
+  ws.on('error', err => {
+    if (aborted) return;
+    aborted = true;
+    cleanup();
+    if (!res.headersSent) sendJson(res, 500, { ok: false, error: `写入临时视频失败: ${err.message}` });
+  });
+
+  req.pipe(ws);
+  ws.on('finish', startPythonInference);
 }
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${HOST}`);
   const urlPath = decodeURIComponent(url.pathname);
+
+  if (urlPath.startsWith('/api/boards')) {
+    try {
+      await boardGateway.handleRequest(req, res, url);
+    } catch (err) {
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+    }
+    return;
+  }
 
   if (urlPath.startsWith('/api/tactile-force/') && req.method === 'OPTIONS') {
     res.writeHead(204, CORS_HEADERS);

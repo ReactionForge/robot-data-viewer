@@ -111,12 +111,21 @@
     const COLORS = ['#3a8d70', '#4d82c7', '#c5784e', '#8d65b2', '#c08f32', '#2b91a0', '#c2658b', '#888c8b'];
     const GCOL = { left: '#287d61', right: '#356fc0' }, GMET = { angleDeg: 'qaPlotAngle', raw: 'qaPlotRaw', angleSpeed: 'qaPlotSpeed' };
     const FMET = { fz: 'qaPlotFz', shear: 'qaPlotShear', fx: 'qaPlotFx', fy: 'qaPlotFy' };
-    const GUNIT = { angleDeg: '°', raw: '', angleSpeed: '°/s' }, LABELS = { offsets: 'qaPlotOffsets', sequence: 'qaPlotSequence', grippers: 'qaPlotGrippers', imu: 'qaPlotImu', force: 'qaPlotForce' };
+    const PMET = { xyz: 'qaPlotPoseXyz', leftXyz: 'qaPlotPoseLeftXyz', rightXyz: 'qaPlotPoseRightXyz', speed: 'qaPlotPoseSpeed', step: 'qaPlotPoseStep', rel: 'qaPlotPoseRel', leftRpy: 'qaPlotPoseLeftRpy', rightRpy: 'qaPlotPoseRightRpy' };
+    const PAXIS = { xyz: 'qaPlotPoseAxisPos', leftXyz: 'qaPlotPoseAxisPos', rightXyz: 'qaPlotPoseAxisPos', speed: 'qaPlotPoseAxisSpd', step: 'qaPlotPoseAxisStep', rel: 'qaPlotPoseAxisRel', leftRpy: 'qaPlotPoseAxisRpy', rightRpy: 'qaPlotPoseAxisRpy' };
+    const GUNIT = { angleDeg: '°', raw: '', angleSpeed: '°/s' }, LABELS = { offsets: 'qaPlotOffsets', sequence: 'qaPlotSequence', grippers: 'qaPlotGrippers', imu: 'qaPlotImu', force: 'qaPlotForce', pose: 'qaPlotPose' };
     const root = el('div', { class: 'qa-plots' }), shell = $('mediaWorkspace'), videoPane = $('cameraView'), handle = $('linkedHandle');
     let ratio = clamp(Number(C.storeGet('rdv.linked.ratio', 75)) || 75, 25, 75);
     const selections = { linked: new Set(['offsets', 'grippers']), analysis: new Set(Object.keys(LABELS)) };
-    const hidden = { offsets: new Set(), sequence: new Set(), grippers: new Set(), imu: new Set(), force: new Set() };
-    let viewport = null, active = [], legacy = null, grip = 'angleDeg', forceMetric = 'fz', imuMode = 'accel', gripFull = false, env = true, hover = false, zoomMode = false;
+    const hidden = { offsets: new Set(), sequence: new Set(), grippers: new Set(), imu: new Set(), force: new Set(), pose: new Set() };
+    let viewport = null, active = [], legacy = null, grip = 'angleDeg', forceMetric = 'fz', poseMetric = 'xyz', imuMode = 'accel', gripFull = false, env = true, hover = false, zoomMode = false;
+    const hasPoseData = d => Boolean(d?.poseTrace?.left?.min || d?.poseTrace?.right?.min);
+    const resolvePlotPoseData = () => {
+      const d = app.dataset(), csvD = app.session()?.csvPoseDataset || null;
+      if (hasPoseData(d)) return d;
+      if (hasPoseData(csvD)) return csvD;
+      return d || csvD;
+    };
 
     let lastLinkedH = -1, lastVideoH = -1, layoutRaf = 0;
     function layout(force = false) {
@@ -140,7 +149,7 @@
 
     const destroyManifest = () => { for (const v of active) { if (v.resizeRaf) cancelAnimationFrame(v.resizeRaf); if (v.tipRaf) cancelAnimationFrame(v.tipRaf); v.resize.disconnect(); v.plot.destroy(); if (v.tracks) v.tracks.canvas.width = v.tracks.canvas.height = 0; } active = []; root.replaceChildren(); };
     const destroyLegacy = () => { if (legacy) { if (legacy.resizeRaf) cancelAnimationFrame(legacy.resizeRaf); if (legacy.tipRaf) cancelAnimationFrame(legacy.tipRaf); legacy.resize.disconnect(); legacy.plot.destroy(); legacy = null; } $('plot').replaceChildren(); };
-    const curRange = () => viewport || { min: 0, max: Math.max(1e-3, app.session()?.qa?.duration || 1) };
+    const curRange = () => viewport || { min: 0, max: Math.max(1e-3, app.session()?.qa?.duration || app.session()?.csvPoseDataset?.summary?.duration || app.duration() || 1) };
 
     function models(kind, d) {
       const at = (name, key, arrOrFn, ex = {}) => typeof arrOrFn === 'function' ? { name, key, values: arrOrFn, ...ex } : { name, key, arr: arrOrFn, values: i => arrOrFn[i], ...ex };
@@ -175,6 +184,63 @@
           }, { unit: 'N', title: c.key + ' (' + c.force.preset + ')' });
         });
       }
+      if (kind === 'pose') {
+        if (!hasPoseData(d)) return [];
+        const hasL = Boolean(d.poseTrace?.left?.min), hasR = Boolean(d.poseTrace?.right?.min);
+        const pmL = d.poseValidMask?.left, pmR = d.poseValidMask?.right;
+        const pL = d.pose?.left, pR = d.pose?.right;
+        const lName = t('qaPlotPoseLeftArm'), rName = t('qaPlotPoseRightArm');
+        const axisCols = ['#e06c65', '#4bb87c', '#589be6'];
+        const dualCols = { left: ['#2eb88a', '#4da3ff', '#78d6c6'], right: ['#e07b53', '#e6b34d', '#c57be8'] };
+        const posVal = (pm, pos, axis) => i => (pm && pm[i] ? pos[i * 3 + axis] : NaN);
+        const stepVal = (pm, pos) => i => {
+          if (!pm || !pm[i] || i <= 0 || !pm[i - 1]) return NaN;
+          const o = i * 3;
+          return Math.hypot(pos[o] - pos[o - 3], pos[o + 1] - pos[o - 2], pos[o + 2] - pos[o - 1]);
+        };
+        const rpyVal = (pm, qArr, axis) => i => {
+          if (!pm || !pm[i] || !qArr || !global.NeoteSpatialMath) return NaN;
+          const q = global.NeoteSpatialMath.quatXyzwToWxyz(qArr, i * 4);
+          return q ? global.NeoteSpatialMath.eulerDegFromQuatWxyz(q)[axis] : NaN;
+        };
+        if (poseMetric === 'xyz') {
+          const out = [];
+          if (hasL) for (let a = 0; a < 3; a++) out.push(at(`${lName} ${'XYZ'[a]}`, `l_${'xyz'[a]}`, posVal(pmL, pL.position, a), { unit: 'm', color: dualCols.left[a] }));
+          if (hasR) for (let a = 0; a < 3; a++) out.push(at(`${rName} ${'XYZ'[a]}`, `r_${'xyz'[a]}`, posVal(pmR, pR.position, a), { unit: 'm', color: dualCols.right[a] }));
+          return out;
+        }
+        if (poseMetric === 'leftXyz' || poseMetric === 'rightXyz') {
+          const isL = poseMetric === 'leftXyz', ok = isL ? hasL : hasR, pm = isL ? pmL : pmR, pos = isL ? pL?.position : pR?.position, nm = isL ? lName : rName;
+          return ok ? [0, 1, 2].map(a => at(`${nm} ${'XYZ'[a]}`, `${isL ? 'l' : 'r'}_${'xyz'[a]}`, posVal(pm, pos, a), { unit: 'm', color: axisCols[a] })) : [];
+        }
+        if (poseMetric === 'speed') {
+          const out = [];
+          if (hasL && pL.speedMps) out.push(at(lName, 'l_spd', pL.speedMps, { unit: 'm/s', color: '#2eb88a' }));
+          if (hasR && pR.speedMps) out.push(at(rName, 'r_spd', pR.speedMps, { unit: 'm/s', color: '#e07b53' }));
+          return out;
+        }
+        if (poseMetric === 'step') {
+          const out = [];
+          if (hasL) out.push(at(lName, 'l_step', stepVal(pmL, pL.position), { unit: 'm', color: '#2eb88a' }));
+          if (hasR) out.push(at(rName, 'r_step', stepVal(pmR, pR.position), { unit: 'm', color: '#e07b53' }));
+          return out;
+        }
+        if (poseMetric === 'rel') {
+          if (!hasL || !hasR) return [];
+          const out = [0, 1, 2].map(a => at('Δ' + 'XYZ'[a], 'rel_' + 'xyz'[a], i => (pmL[i] && pmR[i] ? pR.position[i * 3 + a] - pL.position[i * 3 + a] : NaN), { unit: 'm', color: axisCols[a] }));
+          out.push(at(t('qaPlotPoseBase'), 'rel_dist', i => {
+            if (!pmL[i] || !pmR[i]) return NaN;
+            const o = i * 3;
+            return Math.hypot(pR.position[o] - pL.position[o], pR.position[o + 1] - pL.position[o + 1], pR.position[o + 2] - pL.position[o + 2]);
+          }, { unit: 'm', color: '#e6b34d', thick: true }));
+          return out;
+        }
+        if (poseMetric === 'leftRpy' || poseMetric === 'rightRpy') {
+          const isL = poseMetric === 'leftRpy', ok = isL ? hasL : hasR, pm = isL ? pmL : pmR, qArr = isL ? pL?.quaternion : pR?.quaternion, nm = isL ? lName : rName;
+          return ok && qArr ? ['Roll', 'Pitch', 'Yaw'].map((lbl, a) => at(`${nm} ${lbl}`, `${isL ? 'l' : 'r'}_rpy_${a}`, rpyVal(pm, qArr, a), { unit: '°', color: axisCols[a] })) : [];
+        }
+        return [];
+      }
       if (imuMode === 'dt') return [
         at(t('qaPlotLeft'), 'leftDt', l.dtMs, { unit: 'ms' }), at(t('qaPlotRight'), 'rightDt', r.dtMs, { unit: 'ms' }), at('IMU', 'imuDt', d.imu.dtMs, { unit: 'ms' }),
         at('gap', 'gapExceeded', i => { let mx = -1; for (const x of [l, r, d.imu]) if (x.flags[i] & S.GAP) mx = Math.max(mx, Number.isFinite(x.dtMs[i]) ? x.dtMs[i] : 0); return mx >= 0 ? mx : NaN; }, { points: true, color: '#d94e46' })
@@ -183,7 +249,7 @@
     }
 
     function setZoom(b) {
-      const dur = app.session()?.qa?.duration; if (!dur) return;
+      const dur = app.session()?.qa?.duration || app.session()?.csvPoseDataset?.summary?.duration || app.duration(); if (!dur) return;
       viewport = b ? { min: clamp(b.min, 0, dur), max: clamp(b.max, 0, dur) } : null;
       if (viewport && viewport.max - viewport.min < 1e-5) { viewport = null; return; }
       const r = curRange();
@@ -279,9 +345,13 @@
         const sel = el('select', { on: { change: e => { forceMetric = e.target.value; render(); } } }, ...Object.entries(FMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
         sel.value = forceMetric; describe(sel, t('qaPlotForce')); head.append(sel);
       }
+      if (kind === 'pose') {
+        const sel = el('select', { on: { change: e => { poseMetric = e.target.value; render(); } } }, ...Object.entries(PMET).map(([k, v]) => el('option', { value: k, text: t(v) })));
+        sel.value = poseMetric; describe(sel, t('qaPlotPose')); head.append(sel);
+      }
       if (kind === 'sequence') head.firstChild.textContent += ' · ' + (data.activeCameraKeys || data.cameraKeys).map(k => k + ': Δ=' + (data.expectedSeqStep[k] ?? '—')).join(', ');
-      const chart = el('div', { class: 'qa-plot-surface' }), guide = kind === 'grippers' || kind === 'offsets' || kind === 'force';
-      card.append(head, guide ? el('p', { class: 'qa-plot-caption', text: t(kind === 'grippers' ? 'qaPlotGripperNote' : kind === 'force' ? 'qaPlotForceNote' : 'qaPlotOffsetNote') }) : null, chart);
+      const chart = el('div', { class: 'qa-plot-surface' }), guide = kind === 'grippers' || kind === 'offsets' || kind === 'force' || kind === 'pose';
+      card.append(head, guide ? el('p', { class: 'qa-plot-caption', text: t(kind === 'grippers' ? 'qaPlotGripperNote' : kind === 'force' ? 'qaPlotForceNote' : kind === 'pose' ? 'qaPlotPoseNote' : 'qaPlotOffsetNote') }) : null, chart);
 
       let tracks = null;
       if (kind === 'grippers') {
@@ -299,11 +369,11 @@
       root.append(card);
 
       const lines = models(kind, data), axis = axisStyle(), thr = app.thresholds(), warnRef = app.session()?.qa?.effectiveWarnMs ?? thr.warnMs, safe = (v, fb) => Number.isFinite(v) ? v : fb;
-      if (kind === 'force' && !lines.length) {
-        chart.append(el('p', { class: 'qa-plot-empty', text: t('qaForceEmpty') }));
+      if ((kind === 'force' || kind === 'pose') && !lines.length) {
+        chart.append(el('p', { class: 'qa-plot-empty', text: t(kind === 'pose' ? 'qaPlotPoseEmpty' : 'qaForceEmpty') }));
         return null;
       }
-      const refs = kind === 'offsets' ? [-warnRef, warnRef] : kind === 'imu' ? (imuMode === 'dt' ? [thr.gripperMs, thr.imuMs] : [imuMode === 'accel' ? 1 : 0]) : kind === 'force' ? [0] : [];
+      const refs = kind === 'offsets' ? [-warnRef, warnRef] : kind === 'imu' ? (imuMode === 'dt' ? [thr.gripperMs, thr.imuMs] : [imuMode === 'accel' ? 1 : 0]) : (kind === 'force' || kind === 'pose') ? [0] : [];
       const y = { auto: true };
       if (kind === 'offsets') y.range = (_, lo, hi) => [Math.min(-warnRef * 1.1, safe(lo, 0)), Math.max(warnRef * 1.1, safe(hi, 0))];
       if (kind === 'grippers' && gripFull && grip === 'angleDeg') y.range = (_, lo, hi) => [0, Math.max(60, safe(hi, 60))];
@@ -331,12 +401,17 @@
         scales: { x: { time: false }, y },
         axes: [
           { ...axis, size: 36, gap: 6, ...(guide ? { label: t('qaPlotTimeAxis'), labelSize: 16 } : {}), values: (_, ts) => ts.map(v => number(v, 3) + (guide ? '' : ' s')) },
-          { ...axis, size: 48, ...(guide ? { label: t(kind === 'offsets' ? 'qaPlotOffsetAxis' : kind === 'force' ? FMET[forceMetric] : GMET[grip]), labelSize: 18 } : kind === 'imu' ? { label: t(imuMode === 'accel' ? 'qaPlotAccel' : imuMode === 'gyro' ? 'qaPlotGyro' : 'qaPlotDt'), labelSize: 18 } : {}) }
+          { ...axis, size: 48, ...(guide ? { label: t(kind === 'offsets' ? 'qaPlotOffsetAxis' : kind === 'force' ? FMET[forceMetric] : kind === 'pose' ? PAXIS[poseMetric] : GMET[grip]), labelSize: 18 } : kind === 'imu' ? { label: t(imuMode === 'accel' ? 'qaPlotAccel' : imuMode === 'gyro' ? 'qaPlotGyro' : 'qaPlotDt'), labelSize: 18 } : {}) }
         ],
         series: [{}, ...lines.map((l, i) => ({ label: l.name, stroke: l.color || COLORS[i % COLORS.length], width: l.points ? 0 : l.thick ? 2.5 : 1.4, show: !hidden[kind].has(l.key), dash: l.dash, paths: l.points ? () => null : undefined, points: l.points ? { show: true, size: 7, fill: l.color, stroke: l.color } : { show: false } }))],
         hooks: { drawAxes: [inst => drawRefs(inst, refs)], ...(tracks ? { draw: [drawBtns] } : {}) }
       }, packPlotData(data, lines, curRange()), chart, guide ? 190 : 175,
-        (sec, p) => { const idx = M.nearest(data, sec + data.timeSec[0]); if (idx >= 0 && (idx !== app.clock.current.index || (p && app.playing()))) app.seekFrame(idx, { pause: p }); },
+        (sec, p) => {
+          const idx = M.nearest(data, sec + data.timeSec[0]);
+          if (idx < 0) return;
+          if (data.isCsvFallback) { if (p) app.pause(); app.seek(M.mediaTime(data, idx)); return; }
+          if (idx !== app.clock.current.index || (p && app.playing())) app.seekFrame(idx, { pause: p });
+        },
         setZoom,
         (sec, tip, prev) => {
           const idx = M.nearest(data, sec + data.timeSec[0]); if (idx < 0) return undefined;
@@ -361,7 +436,7 @@
         it.addEventListener('click', () => { const sh = hidden[kind].has(l.key); sh ? hidden[kind].delete(l.key) : hidden[kind].add(l.key); setPressed(it, sh); view.plot.setSeries(i + 1, { show: sh }); view.resetCursor(); moveCursors(app.clock.current); });
         leg.append(it);
       });
-      if (refs.length && kind !== 'force') {
+      if (refs.length && kind !== 'force' && kind !== 'pose') {
         const n = el('span', { class: 'qa-legend-item qa-legend-reference', dataset: { stroke: 'dashed' }, text: kind === 'offsets' ? '±' + warnRef + ' ms ' + t('qaWarnRef') : imuMode === 'dt' ? t('qaGripThreshold') + ' ' + thr.gripperMs + ' · ' + t('qaImuThreshold') + ' ' + thr.imuMs + ' ms' : imuMode === 'accel' ? '1.0 g ' + t('qaAccelRef') : '0 °/s ' + t('qaGyroRef') });
         n.style.setProperty('--series-color', '#a78351'); leg.append(n);
       }
@@ -379,9 +454,11 @@
           if (qx !== legacy.lastX) { legacy.lastX = qx; legacy.vertical.style.transform = 'translateX(' + qx + 'px)'; }
         }
       }
-      if (f.index < 0) return;
+      const idxOf = v => v.data.isCsvFallback ? M.nearest(v.data, sec + v.data.timeSec[0]) : f.index;
       for (let k = 0; k < active.length; k++) {
         const v = active[k], { plot, lines, vertical, horizontal, tracks } = v;
+        const curIdx = idxOf(v);
+        if (curIdx < 0) continue;
         const x = plot.scales.x, vis = sec >= x.min && sec <= x.max, visCh = vis !== v.lastVis;
         if (visCh) { v.lastVis = vis; vertical.hidden = !vis; if (tracks) tracks.cursor.hidden = !vis; }
         if (vis) {
@@ -393,13 +470,13 @@
             if (tracks) tracks.cursor.style.transform = tf;
           }
         }
-        if (visCh || f.index !== v.lastIdx) {
-          v.lastIdx = f.index;
+        if (visCh || curIdx !== v.lastIdx) {
+          v.lastIdx = curIdx;
           let yVal = NaN;
           if (vis) {
             for (let i = 0; i < lines.length; i++) {
               if (!plot.series[i + 1].show) continue;
-              const val = lines[i].arr ? lines[i].arr[f.index] : lines[i].values(f.index);
+              const val = lines[i].arr ? lines[i].arr[curIdx] : lines[i].values(curIdx);
               if (Number.isFinite(val)) { yVal = val; break; }
             }
           }
@@ -415,10 +492,29 @@
 
     function render() {
       destroyManifest();
-      const view = app.view(); if ((view !== 'linked' && view !== 'analysis') || !app.session()) { root.remove(); return; }
+      const view = app.view(); if ((view !== 'linked' && view !== 'analysis' && view !== 'spatial') || !app.session()) { root.remove(); return; }
+      if (view === 'spatial') {
+        const pd = resolvePlotPoseData();
+        if (!hasPoseData(pd) || !global.uPlot) { root.remove(); return; }
+        $('spatialPlotMount').append(root);
+        const v = makePlot('pose', pd);
+        if (v) active = [v];
+        moveCursors(app.clock.current);
+        return;
+      }
       $(view === 'linked' ? 'linkedPlotMount' : 'analysisPlotMount').append(root); layout(true);
-      const d = app.dataset();
-      if (!d || !global.uPlot) { if (view === 'analysis' && !app.session()?.manifest) { root.remove(); return; } root.append(el('p', { class: 'panel qa-plot-empty', text: t(!global.uPlot ? 'qaPlotUnavailable' : app.session()?.qa ? 'qaIndexing' : 'qaPlotNoData') })); return; }
+      const d = app.dataset(), pd = resolvePlotPoseData();
+      if (!d || !global.uPlot) {
+        if (view === 'analysis' && hasPoseData(pd) && global.uPlot) {
+          const v = makePlot('pose', pd);
+          if (v) active = [v];
+          moveCursors(app.clock.current);
+          return;
+        }
+        if (view === 'analysis' && !app.session()?.manifest) { root.remove(); return; }
+        root.append(el('p', { class: 'panel qa-plot-empty', text: t(!global.uPlot ? 'qaPlotUnavailable' : app.session()?.qa ? 'qaIndexing' : 'qaPlotNoData') }));
+        return;
+      }
       const bar = el('div', { class: 'qa-plot-controls' }), set = selections[view];
       for (const k of Object.keys(LABELS)) { const cb = el('input', { type: 'checkbox', checked: set.has(k), on: { change: () => { cb.checked ? set.add(k) : set.delete(k); render(); } } }); bar.append(el('label', {}, cb, t(LABELS[k]))); }
       const hb = el('button', { type: 'button', class: 'btn', text: t('qaPlotHover'), on: { click: () => { hover = !hover; setPressed(hb, hover); } } });
@@ -426,7 +522,7 @@
       setPressed(hb, hover); setPressed(zb, zoomMode);
       bar.append(hb, zb, el('button', { type: 'button', class: 'btn', text: t('qaPlotReset'), on: { click: () => setZoom(null) } }), el('small', { text: t('qaPlotHelp') }));
       root.append(bar);
-      if (set.size) active = Object.keys(LABELS).filter(k => set.has(k)).map(k => makePlot(k, d)).filter(Boolean);
+      if (set.size) active = Object.keys(LABELS).filter(k => set.has(k)).map(k => makePlot(k, k === 'pose' ? pd : d)).filter(Boolean);
       else root.append(el('p', { class: 'panel qa-plot-empty', text: t('qaPlotChoose') }));
       moveCursors(app.clock.current);
     }
@@ -449,7 +545,7 @@
       moveCursors(app.clock.current);
     }
 
-    app.on('view', render); app.on('data', () => { imuMode = app.session()?.qa?.imuEnabled === false ? 'dt' : 'accel'; if (app.session()?.channels?.some(c => c.force)) selections.linked.add('force'); render(); }); app.on('force', () => { selections.linked.add('force'); selections.analysis.add('force'); render(); }); app.on('locale', render); app.on('theme', render);
+    app.on('view', render); app.on('session', render); app.on('data', () => { imuMode = app.session()?.qa?.imuEnabled === false ? 'dt' : 'accel'; if (app.session()?.channels?.some(c => c.force)) selections.linked.add('force'); if (hasPoseData(resolvePlotPoseData())) selections.linked.add('pose'); render(); }); app.on('force', () => { selections.linked.add('force'); selections.analysis.add('force'); render(); }); app.on('locale', render); app.on('theme', render);
     app.on('release', () => { if (layoutRaf) { cancelAnimationFrame(layoutRaf); layoutRaf = 0; } lastLinkedH = lastVideoH = -1; viewport = null; Object.values(hidden).forEach(s => s.clear()); destroyManifest(); destroyLegacy(); root.remove(); });
     app.clock.subscribe(moveCursors);
     return { renderLegacy, destroyLegacy, layout };
@@ -769,7 +865,7 @@
         const info = await probeBridge(true);
         if (!info?.ok) { app.toast(info?.error || app.t('qaForceNoEnv'), true); return; }
       }
-      const tac = s.channels.filter(c => c.group === 'tactile' && (c.blob || c.segments?.length));
+      const tac = s.channels.filter(c => c.group === 'tactile' && (c.blob || c.segments?.length || c.remoteBoard));
       if (!tac.length) return;
       const ac = new AbortController(); forceJob = ac; forceProgressText = '';
       const preset = fPreset.value || 'best4', d = app.dataset(), sk = sessionForceKey(s);
@@ -790,8 +886,16 @@
           });
           forceProgressText = app.t('qaForceCalibrating', { name: nm });
           updateForceUi();
-          const bodyBlob = ch.segments?.length ? new Blob(ch.segments, { type: 'video/mp4' }) : ch.blob;
-          const resp = await fetch(apiBase + '/api/tactile-force/run?' + qs.toString(), { method: 'POST', body: bodyBlob, signal: ac.signal });
+          let resp;
+          if (!ch.blob && !ch.segments?.length && ch.remoteBoard) {
+            qs.set('boardId', ch.remoteBoard.boardId);
+            qs.set('sessionId', ch.remoteBoard.sessionId);
+            qs.set('role', ch.remoteBoard.role);
+            resp = await fetch(apiBase + '/api/tactile-force/run?' + qs.toString(), { method: 'POST', signal: ac.signal });
+          } else {
+            const bodyBlob = ch.segments?.length ? new Blob(ch.segments, { type: 'video/mp4' }) : ch.blob;
+            resp = await fetch(apiBase + '/api/tactile-force/run?' + qs.toString(), { method: 'POST', body: bodyBlob, signal: ac.signal });
+          }
           if (!resp.ok) {
             let msg = 'HTTP ' + resp.status;
             try { const ej = await resp.json(); if (ej?.error) msg = ej.error; } catch {}

@@ -739,6 +739,25 @@
     qaForceFailed: ['{name} 解析失败：{reason}', '{name} inference failed: {reason}'],
     qaForceDetails: ['触觉力 (N)', 'Tactile force (N)'],
     qaForceCached: ['已加载 {n} 路触觉力数据', '{n} tactile force channel(s) loaded'],
+    qaPlotPose: ['双臂轨迹', 'Dual-Arm Pose'],
+    qaPlotPoseNote: ['双臂 3D 位置、速度、单帧步长、相对位移与姿态角随时间变化；点击图例开关单轴，拖动定位、Shift+拖动缩放。', 'Dual-arm 3D position, speed, step, relative delta and Euler angles over time; toggle axes via legend, drag to seek, Shift-drag to zoom.'],
+    qaPlotPoseEmpty: ['当前录制无双臂轨迹数据。', 'No dual-arm trajectory data in session.'],
+    qaPlotPoseXyz: ['双臂位置 XYZ (m)', 'Dual-Arm XYZ (m)'],
+    qaPlotPoseLeftXyz: ['左臂位置 XYZ (m)', 'Left Arm XYZ (m)'],
+    qaPlotPoseRightXyz: ['右臂位置 XYZ (m)', 'Right Arm XYZ (m)'],
+    qaPlotPoseSpeed: ['实时速度 (m/s)', 'Speed (m/s)'],
+    qaPlotPoseStep: ['单帧步长 (m)', 'Step Size (m)'],
+    qaPlotPoseRel: ['相对位移 ΔXYZ (m)', 'Relative ΔXYZ (m)'],
+    qaPlotPoseLeftRpy: ['左臂姿态 R/P/Y (°)', 'Left R/P/Y (°)'],
+    qaPlotPoseRightRpy: ['右臂姿态 R/P/Y (°)', 'Right R/P/Y (°)'],
+    qaPlotPoseAxisPos: ['位置 (m)', 'Position (m)'],
+    qaPlotPoseAxisSpd: ['速度 (m/s)', 'Speed (m/s)'],
+    qaPlotPoseAxisStep: ['步长 (m)', 'Step (m)'],
+    qaPlotPoseAxisRel: ['相对位移 (m)', 'Delta (m)'],
+    qaPlotPoseAxisRpy: ['姿态角 (°)', 'Angle (°)'],
+    qaPlotPoseLeftArm: ['左臂', 'Left'],
+    qaPlotPoseRightArm: ['右臂', 'Right'],
+    qaPlotPoseBase: ['双臂基线 |Δ|', 'Baseline |Δ|'],
     qaSpatial: ['双臂空间轨迹', 'Dual-Arm Trajectory'], qaSpatialTab: ['3D 轨迹', '3D Trajectory'],
     qaSpatialOpen: ['展开 3D 轨迹', 'Show 3D'], qaSpatialClose: ['收起 3D', 'Hide 3D'],
     qaSpatialReset: ['复位视角', 'Reset view'], qaSpatialLoading: ['加载 3D 舞台…', 'Loading 3D stage…'], qaSpatialUnsupported: ['WebGL 不可用，已切换 2D 投影。', 'WebGL unavailable; 2D fallback active.'],
@@ -778,7 +797,40 @@
     sessionRestoreDenied: ['未授予文件读取权限，无法恢复该会话。', 'Read permission was denied; could not restore session.'],
     sessionRestored: ['已恢复上次导入的 {n} 个会话。', 'Restored {n} previously imported session(s).'],
     sessionFileOriginNote: ['当前通过 file:// 直接打开，浏览器安全策略会阻止刷新后自动读取本地文件；可重新选择，或运行 npm start 通过本地服务打开以在刷新后自动保留会话。', 'Opened via file:// — browser security blocks re-reading local files after reload. Re-open below, or run npm start for automatic session persistence.'],
-    sessionClearRecent: ['清除记录', 'Clear']
+    sessionClearRecent: ['清除记录', 'Clear'],
+    onlineReady: ['在线直连', 'Online'],
+    boardRefresh: ['扫描局域网板卡', 'Scan LAN boards'],
+    boardAddIp: ['+ 手动连IP', '+ Add IP'],
+    boardLocalMode: ['本地文件', 'Local files'],
+    boardSessionsTitle: ['{name} 会话', '{name} Sessions'],
+    boardScanning: ['扫描板卡中…', 'Scanning boards…'],
+    boardNoneFound: ['未发现局域网板卡', 'No LAN boards found'],
+    boardCountUnit: ['{n}条', '{n}'],
+    boardOffline: ['离线', 'Offline'],
+    boardSortNewest: ['最新优先', 'Newest'],
+    boardSortOldest: ['最早优先', 'Oldest'],
+    boardSortDuration: ['时长最长', 'Longest'],
+    boardLoadingSessions: ['正在读取板卡会话…', 'Loading board sessions…'],
+    boardNoSessions: ['该板卡暂无录制会话。', 'No recordings on this board.'],
+    boardSessionLoadFail: ['读取板卡会话失败：{reason}', 'Failed to load board sessions: {reason}'],
+    boardOpenFail: ['打开在线会话失败：{reason}', 'Failed to open online session: {reason}'],
+    boardConnectTitle: ['手动连接 3588 板卡', 'Connect to 3588 Board'],
+    boardHostLabel: ['板卡 IP 或主机名', 'Board IP or hostname'],
+    boardHostPlaceholder: ['如 192.168.1.201 或 192.168.1.201:8080', 'e.g. 192.168.1.201 or 192.168.1.201:8080'],
+    boardAliasLabel: ['显示名称（可选）', 'Display name (optional)'],
+    boardAliasPlaceholder: ['留空自动按 IP 命名（如 201号板）', 'Auto-named from IP if blank (e.g. Board 201)'],
+    boardConnectBtn: ['连接并保存', 'Connect'],
+    boardConnectHint: ['支持局域网 IP（默认端口 8080）或 .local 主机名；连接成功后自动加入顶部板卡栏。', 'Enter a LAN IP (default port 8080) or .local host; saved boards appear in the top bar.'],
+    boardConnected: ['已连接 {name}（{n} 条会话）', 'Connected to {name} ({n} sessions)'],
+    boardAddedOffline: ['已保存 {name}，当前离线（可稍后点击刷新）', 'Saved {name} (currently offline)'],
+    boardSavedList: ['已保存的手动板卡', 'Saved manual boards'],
+    boardRemove: ['移除', 'Remove'],
+    boardRemoved: ['已移除板卡。', 'Board removed.'],
+    boardDownloadTar: ['下载 TAR', 'Download TAR'],
+    boardProjecting: ['封装中', 'Projecting'],
+    boardIncomplete: ['未封存', 'Unsealed'],
+    boardFilled: ['+{n} 补帧', '+{n} fill'],
+    boardStartHint: ['需先运行「启动工作台.bat」或 npm start 才可直连局域网板卡。', 'Run 启动工作台.bat or npm start to connect to LAN boards.']
   };
 
   /* ── Zero-Dependency MP4 / fMP4 Sample Indexer & WebCodecs Frame Engine ── */
@@ -1819,6 +1871,293 @@
     return { attach, setTargets, isReady, getTrackInfo, renderFrames, prefetchAdjacentGop, cancelWork, resetDecoders, dispose };
   }
 
+  /* ── Adaptive O(1) fMP4 MSE Player for Online 3588 Multi-Camera Streaming ── */
+  const mseIndexCache = new Map();
+  function decodeB64Bytes(b64) {
+    const bin = atob(b64), out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function patchInitFourCC(initBytes, fromTag, toTag) {
+    const out = new Uint8Array(initBytes);
+    if (!fromTag || !toTag || fromTag.length !== 4 || toTag.length !== 4 || fromTag === toTag) return out;
+    const boxes = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl']);
+    const walk = (s, e) => {
+      for (let off = s; off + 8 <= e;) {
+        let sz = mp4U32(out, off), h = 8;
+        const typ = mp4Tag(out, off + 4);
+        if (sz === 1) { if (off + 16 > e) break; sz = mp4U64(out, off + 8); h = 16; }
+        else if (sz === 0) sz = e - off;
+        if (sz < h || off + sz > e) break;
+        if (boxes.has(typ)) walk(off + h, off + sz);
+        else if (typ === 'stsd' && off + h + 16 <= off + sz) {
+          const eo = off + h + 8;
+          if (eo + 8 <= off + sz && mp4Tag(out, eo + 4) === fromTag) {
+            for (let i = 0; i < 4; i++) out[eo + 4 + i] = toTag.charCodeAt(i);
+          }
+        }
+        off += sz;
+      }
+    };
+    walk(0, out.length);
+    return out;
+  }
+  function findMseFrag(idx, tSec) {
+    const n = idx.fragment_count;
+    if (n <= 1 || !idx.timescale || !idx.times || idx.times.length < 2) return 0;
+    const origin = idx.times[0], tgt = origin + Math.max(0, tSec) * idx.timescale;
+    if (tgt <= origin) return 0;
+    if (tgt >= idx.times[n]) return n - 1;
+    let lo = 0, hi = n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (idx.times[mid] <= tgt) {
+        if (mid + 1 >= n || idx.times[mid + 1] > tgt) return mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return Math.max(0, Math.min(n - 1, lo));
+  }
+  function planMseBatch(idx, startIdx, maxFrags, maxBytes) {
+    const n = idx.fragment_count;
+    if (startIdx < 0 || startIdx >= n || !idx.offsets || idx.offsets.length < n + 1) return null;
+    const byteStart = idx.offsets[startIdx];
+    let endIdx = startIdx;
+    while (endIdx + 1 < n && endIdx - startIdx + 1 < maxFrags) {
+      const nextEnd = idx.offsets[endIdx + 2] - 1;
+      if (nextEnd - byteStart + 1 > maxBytes) break;
+      endIdx++;
+    }
+    const byteEnd = idx.offsets[endIdx + 1] - 1;
+    return byteEnd >= byteStart ? { startIdx, endIdx, byteStart, byteEnd } : null;
+  }
+  function mseBufferedAhead(ranges, t) {
+    for (let i = 0; i < ranges.length; i++) {
+      const s = ranges.start(i), e = ranges.end(i);
+      if (t >= s - 0.12 && t <= e + 0.05) return Math.max(0, e - t);
+    }
+    return 0;
+  }
+  function mseIsBuffered(ranges, t) {
+    for (let i = 0; i < ranges.length; i++) {
+      if (t >= ranges.start(i) - 0.12 && t <= ranges.end(i) - 0.04) return true;
+    }
+    return false;
+  }
+  function attachMseFmp4Player(video, videoUrl, indexUrl, opts = {}) {
+    const MsCtor = global.MediaSource || global.ManagedMediaSource || null;
+    let disposed = false, gen = 0, abortCtrl = null, seekTm = 0, objUrl = null;
+    let ms = null, sb = null, nextFrag = 0, fetching = false, pendingSeek = null;
+    let initDone = false, fellBack = false, index = null;
+    const cleanups = [];
+    const onEv = (ev, fn) => { video.addEventListener(ev, fn); cleanups.push(() => video.removeEventListener(ev, fn)); };
+    const LOW_S = 3.5, HIGH_S = 8.0, MAX_FRAGS = 3, MAX_BYTES = 4 * 1024 * 1024, KEEP_BACK = 6, KEEP_AHEAD = 16;
+
+    const teardownMse = () => {
+      gen++;
+      if (seekTm) { clearTimeout(seekTm); seekTm = 0; }
+      if (abortCtrl) { abortCtrl.abort(); abortCtrl = null; }
+      fetching = false; sb = null; ms = null;
+      if (objUrl) { URL.revokeObjectURL(objUrl); objUrl = null; }
+    };
+    const fallbackNative = seekTo => {
+      if (disposed || fellBack) return;
+      fellBack = true;
+      teardownMse();
+      video._err = false;
+      video.preload = 'auto';
+      video.src = videoUrl;
+      if (seekTo && seekTo > 0.05) {
+        video.addEventListener('loadedmetadata', () => {
+          if (!disposed && Number.isFinite(video.duration)) video.currentTime = Math.min(seekTo, Math.max(0, video.duration - 0.05));
+        }, { once: true });
+      }
+    };
+    const waitSb = (buf, g) => (!buf || !buf.updating) ? Promise.resolve() : new Promise(res => {
+      const done = () => { buf.removeEventListener('updateend', done); buf.removeEventListener('error', done); res(); };
+      buf.addEventListener('updateend', done, { once: true });
+      buf.addEventListener('error', done, { once: true });
+      if (disposed || g !== gen) done();
+    });
+    const evict = async (buf, curT, g, aggressive) => {
+      if (disposed || g !== gen || !ms || ms.readyState !== 'open') return;
+      const kb = aggressive ? 1 : KEEP_BACK, ka = aggressive ? 2.5 : KEEP_AHEAD;
+      const r = buf.buffered, rem = [];
+      for (let i = 0; i < r.length; i++) {
+        const s = r.start(i), e = r.end(i);
+        if (e < curT - kb) rem.push([s, e]);
+        else if (s < curT - kb && curT - kb > s + 1) rem.push([s, curT - kb]);
+        if (s > curT + ka) rem.push([s, e]);
+      }
+      for (const [s, e] of rem) {
+        if (disposed || g !== gen || e <= s) return;
+        await waitSb(buf, g);
+        if (disposed || g !== gen) return;
+        try { buf.remove(s, e); await waitSb(buf, g); } catch {}
+      }
+    };
+    const appendSafe = async (buf, data, g) => {
+      if (disposed || g !== gen || !ms || ms.readyState === 'closed') return false;
+      await waitSb(buf, g);
+      if (disposed || g !== gen) return false;
+      try { buf.appendBuffer(data); await waitSb(buf, g); return !disposed && g === gen; }
+      catch (err) {
+        if (err?.name === 'QuotaExceededError') {
+          await evict(buf, video.currentTime || 0, g, true);
+          if (disposed || g !== gen) return false;
+          buf.appendBuffer(data); await waitSb(buf, g); return !disposed && g === gen;
+        }
+        throw err;
+      }
+    };
+    const fetchRange = async (s, e, sig) => {
+      const r = await fetch(videoUrl, { headers: { Range: `bytes=${s}-${e}` }, signal: sig });
+      if (!r.ok && r.status !== 206) throw new Error('HTTP ' + r.status);
+      return await r.arrayBuffer();
+    };
+    const pump = async (maxF = MAX_FRAGS) => {
+      if (disposed || fetching || !sb || !ms || !initDone || !index) return;
+      const g = gen, buf = sb, curT = pendingSeek ?? video.currentTime ?? 0;
+      if (nextFrag >= index.fragment_count) {
+        if (ms.readyState === 'open' && !buf.updating) { try { ms.endOfStream(); } catch {} }
+        return;
+      }
+      if (mseBufferedAhead(buf.buffered, curT) >= HIGH_S && pendingSeek === null) return;
+      const batch = planMseBatch(index, nextFrag, maxF, MAX_BYTES);
+      if (!batch) return;
+      fetching = true;
+      const ac = new AbortController(); abortCtrl = ac;
+      try {
+        const chunk = await fetchRange(batch.byteStart, batch.byteEnd, ac.signal);
+        if (disposed || g !== gen) return;
+        await evict(buf, curT, g, false);
+        if (!(await appendSafe(buf, chunk, g))) return;
+        nextFrag = batch.endIdx + 1;
+        if (pendingSeek !== null) {
+          const tgt = pendingSeek; pendingSeek = null;
+          if (!mseIsBuffered(buf.buffered, tgt) && buf.buffered.length > 0) {
+            let best = null, bestD = 1.5;
+            for (let i = 0; i < buf.buffered.length; i++) {
+              const s = buf.buffered.start(i), d = Math.abs(s - tgt);
+              if (d < bestD) { bestD = d; best = s; }
+            }
+            if (best !== null) video.currentTime = best;
+          }
+        }
+        if (nextFrag >= index.fragment_count && ms.readyState === 'open' && !buf.updating) {
+          try { ms.endOfStream(); } catch {}
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError' || disposed || g !== gen) return;
+        fallbackNative(video.currentTime || opts.initialTime);
+        return;
+      } finally {
+        if (abortCtrl === ac) abortCtrl = null;
+        fetching = false;
+      }
+      if (!disposed && g === gen && nextFrag < index.fragment_count && mseBufferedAhead(buf.buffered, video.currentTime || 0) < LOW_S) {
+        void pump(MAX_FRAGS);
+      }
+    };
+    const seekTo = tSec => {
+      if (disposed || !sb || !initDone || !index) return;
+      if (mseIsBuffered(sb.buffered, tSec)) {
+        const f = findMseFrag(index, tSec);
+        if (nextFrag <= f) nextFrag = f + 1;
+        void pump(MAX_FRAGS);
+        return;
+      }
+      gen++;
+      if (abortCtrl) { abortCtrl.abort(); abortCtrl = null; }
+      fetching = false; pendingSeek = tSec;
+      const tf = findMseFrag(index, tSec);
+      const sf = !index.keyframe_aligned && tf > 0 ? tf - 1 : tf;
+      nextFrag = sf;
+      void pump(!index.keyframe_aligned && tf > 0 ? 2 : 1);
+    };
+
+    onEv('timeupdate', () => { if (!disposed && sb && initDone && !fetching && mseBufferedAhead(sb.buffered, video.currentTime || 0) < LOW_S) void pump(MAX_FRAGS); });
+    onEv('waiting', () => {
+      if (disposed || !sb || !initDone || fetching) return;
+      const t = video.currentTime || 0;
+      if (!mseIsBuffered(sb.buffered, t)) seekTo(t);
+      else if (nextFrag < index.fragment_count) void pump(MAX_FRAGS);
+    });
+    onEv('seeking', () => {
+      if (disposed || !sb || !initDone) return;
+      const t = video.currentTime || 0;
+      if (mseIsBuffered(sb.buffered, t)) { seekTo(t); return; }
+      if (seekTm) clearTimeout(seekTm);
+      seekTm = setTimeout(() => { seekTm = 0; seekTo(video.currentTime || 0); }, 25);
+    });
+    onEv('error', () => { if (!disposed && !fellBack && ms) fallbackNative(video.currentTime || opts.initialTime); });
+
+    (async () => {
+      if (!MsCtor || typeof MsCtor.isTypeSupported !== 'function') { fallbackNative(opts.initialTime); return; }
+      try {
+        let idx = mseIndexCache.get(indexUrl);
+        if (!idx) {
+          const ac = new AbortController(); abortCtrl = ac;
+          const r = await fetch(indexUrl, { signal: ac.signal });
+          if (abortCtrl === ac) abortCtrl = null;
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          idx = await r.json();
+          if (idx?.sealed) {
+            if (mseIndexCache.size >= 64) mseIndexCache.delete(mseIndexCache.keys().next().value);
+            mseIndexCache.set(indexUrl, idx);
+          }
+        }
+        if (disposed) return;
+        if (!idx || idx.mode !== 'mse_fmp4' || !idx.fragmented || !idx.fragment_count || !idx.codec) {
+          fallbackNative(opts.initialTime); return;
+        }
+        let mime = `video/mp4; codecs="${idx.codec}"`, patchFrom = null, patchTo = null;
+        if (!MsCtor.isTypeSupported(mime)) {
+          if (idx.alt_codec && MsCtor.isTypeSupported(`video/mp4; codecs="${idx.alt_codec}"`)) {
+            mime = `video/mp4; codecs="${idx.alt_codec}"`;
+            patchFrom = idx.codec.slice(0, 4); patchTo = idx.alt_codec.slice(0, 4);
+          } else { fallbackNative(opts.initialTime); return; }
+        }
+        index = idx;
+        ms = new MsCtor();
+        objUrl = URL.createObjectURL(ms);
+        video.src = objUrl;
+        ms.addEventListener('sourceopen', async () => {
+          if (disposed || !ms) return;
+          const g = gen;
+          try {
+            sb = ms.addSourceBuffer(mime);
+            let initBytes = idx.init_b64 ? decodeB64Bytes(idx.init_b64) : new Uint8Array(await fetchRange(0, idx.init_end - 1, (abortCtrl = new AbortController()).signal));
+            if (disposed || g !== gen) return;
+            if (patchFrom && patchTo) initBytes = patchInitFourCC(initBytes, patchFrom, patchTo);
+            if (!(await appendSafe(sb, initBytes, g))) return;
+            if (idx.duration_s > 0 && Number.isFinite(idx.duration_s) && ms.readyState === 'open') {
+              try { ms.duration = idx.duration_s; } catch {}
+            }
+            initDone = true;
+            const st = Math.max(0, Math.min(video.currentTime || opts.initialTime || 0, Math.max(0, idx.duration_s - 0.1)));
+            const tf = findMseFrag(idx, st);
+            nextFrag = !idx.keyframe_aligned && tf > 0 ? tf - 1 : tf;
+            if (st > 0.05) { pendingSeek = st; video.currentTime = st; }
+            await pump(!idx.keyframe_aligned && tf > 0 ? 2 : 1);
+          } catch { if (!disposed) fallbackNative(opts.initialTime); }
+        }, { once: true });
+      } catch (err) {
+        if (err?.name !== 'AbortError' && !disposed) fallbackNative(opts.initialTime);
+      }
+    })();
+
+    return {
+      isFallingBack: () => !fellBack && !!ms,
+      dispose() {
+        disposed = true;
+        teardownMse();
+        while (cleanups.length) cleanups.pop()?.();
+      }
+    };
+  }
+
+  global.NeoteMsePlayer = { attach: attachMseFmp4Player };
   global.ViewerFrameEngine = { parseMp4IndexFromBytes, parseMp4Index, createController };
   global.ViewerStrings = ViewerStrings;
   global.TarReader = { readTar };

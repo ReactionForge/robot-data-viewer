@@ -32,7 +32,13 @@
     scrubPlay: false, scrubKey: null,
     hold: { active: false, key: null, dir: 0, step: 1, desiredIdx: -1, renderedIdx: -1, rendering: false },
     step: { inFlight: false, pendingIdx: -1 },
-    tr: { en: null, act: '', cur: '', frame: '', title: '', ratio: -1, focus: '' }
+    tr: { en: null, act: '', cur: '', frame: '', title: '', ratio: -1, focus: '' },
+    board: {
+      available: false,
+      apiBase: (location.protocol === 'http:' || location.protocol === 'https:') ? '' : 'http://127.0.0.1:4173',
+      scanning: false, boards: [], activeId: null, sessions: [], loadingSessions: false,
+      error: null, sort: 'newest', cache: new Map(), openCache: new Map(), reqGen: 0
+    }
   };
   const clock = M.clock(), listeners = new Map(), downloads = new Map(), numFmts = new Map(), annStore = P.createAnnotationStore(), sessionStore = P.createSessionStore(), forceStore = P.createForceStore();
   let persistSaveTm = 0, sessionStoreReady = null;
@@ -227,7 +233,7 @@
   };
   const publishClock = (exact = false, idx) => { if (idx !== undefined) S.forcedIdx = idx; if (!S.dataset || !exact || (S.playing && idx == null)) S.forcedIdx = null; clock.publish(S.dataset, S.time, S.playing, exact, S.forcedIdx); };
   const stopRvfc = v => { if (v && v._rvfcId != null && typeof v.cancelVideoFrameCallback === 'function') { try { v.cancelVideoFrameCallback(v._rvfcId); } catch {} v._rvfcId = null; } };
-  const disposeVid = v => { stopRvfc(v); v.pause(); v.removeAttribute('src'); v.load(); };
+  const disposeVid = v => { if (v._mse) { try { v._mse.dispose(); } catch {} v._mse = null; } stopRvfc(v); v.pause(); v.removeAttribute('src'); v.load(); };
   function releaseSession(s) {
     S.loadTask?.abort(); S.loadTask = S.dataset = null; S.inspPool = null;
     S.attachGen++; S.playGen++; S.snapGen++;
@@ -235,7 +241,7 @@
     S.hold.active = false; S.hold.rendering = false; S.step.inFlight = false; S.step.pendingIdx = -1;
     if (S.frameEngine) { try { S.frameEngine.dispose(); } catch {} S.frameEngine = null; }
     downloads.forEach((tm, u) => { clearTimeout(tm); URL.revokeObjectURL(u); }); downloads.clear();
-    for (const c of s.channels) { if (c.video) disposeVid(c.video); if (c.rightVideo) disposeVid(c.rightVideo); if (c.url) URL.revokeObjectURL(c.url); c.video = c.rightVideo = c.url = null; c._mKey = null; c._mKeyData = null; }
+    for (const c of s.channels) { if (c.video) disposeVid(c.video); if (c.rightVideo) disposeVid(c.rightVideo); if (c.url && !c.remoteUrl) URL.revokeObjectURL(c.url); c.video = c.rightVideo = c.url = null; c._mKey = null; c._mKeyData = null; }
     if (s.batchFiles) { s.lazy = true; s.channels = []; s.signals = []; s._csvDone = false; s.meta = s.reference = s.alignment = null; }
     emit('release'); publishClock(true);
   }
@@ -291,7 +297,7 @@
           });
         } catch (e) { errs.push(t('importFailed', { name: it.name, reason: e.message || String(e) })); }
       }
-      if (newest) { $('searchInput').value = ''; selectSession(newest, true); schedulePersistState(); }
+      if (newest) { S.board.activeId = null; $('searchInput').value = ''; renderBoardBar(); selectSession(newest, true); schedulePersistState(); }
       errs.length ? toast(errs.join('\n'), true) : ok && toast(t('importDone', { n: ok }));
     } finally { S.busy = false; $('main').inert = false; $('loading').hidden = true; }
   }
@@ -354,8 +360,14 @@
     $('sessionSource').textContent = s.source; $('episodeTitle').textContent = s.title;
     const epId = s.info?.session_id || s.meta?.episode_id || '';
     $('episodeId').textContent = epId && epId !== s.title ? epId : ''; $('episodeId').hidden = !$('episodeId').textContent;
+    const dlTar = $('downloadTarBtn');
+    if (s.remote?.tarUrl && s.remote.datasetStatus === 'ready') {
+      dlTar.href = s.remote.tarUrl; dlTar.download = (s.remote.sessionId || 'episode') + '.tar'; dlTar.hidden = false;
+    } else {
+      dlTar.removeAttribute('href'); dlTar.hidden = true;
+    }
     $('columnSelect').value = s.columns; $('metadataPanel').open = false;
-    for (const c of s.channels) { c.url = URL.createObjectURL(c.blob); c.video = createVideo(c, true); }
+    for (const c of s.channels) { c.url = c.remoteUrl || URL.createObjectURL(c.blob); c.video = createVideo(c, true); }
     if (window.ViewerFrameEngine?.createController) S.frameEngine = window.ViewerFrameEngine.createController();
     $('legacyCharts').open = !s.manifest; $('legacyCharts').querySelector('summary').hidden = !s.manifest;
     updateDuration(); setView(!s.channels.length ? 'spatial' : initPlay ? (s.manifest ? 'linked' : 'cameras') : S.view);
@@ -364,9 +376,381 @@
     schedulePersistState();
   }
 
+  /* ── Online 3588 Board Discovery & Streaming Sessions ────────────────────── */
+  const boardDisplayName = b => {
+    if (!b) return '';
+    if (b.alias) return b.alias;
+    if (prefs.lang === 'en' && b.boardNum != null) return 'Board ' + b.boardNum;
+    return b.label || b.host || b.id;
+  };
+  const fmtBoardTime = iso => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const p = v => String(v).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const fmtBoardDuration = sec => {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    const m = Math.floor(s / 60), r = s % 60;
+    if (prefs.lang === 'en') return m ? `${m}m${String(r).padStart(2, '0')}s` : `${r}s`;
+    return m ? `${m}分${r}秒` : `${r}秒`;
+  };
+  const activeBoardObj = () => S.board.boards.find(b => b.id === S.board.activeId) || null;
+
+  function renderBoardBar() {
+    const bar = $('boardBar'), pills = $('boardPills'), addBtn = $('boardAddBtn'), localBtn = $('boardLocalBtn');
+    const st = $('localStatus'), stTxt = $('localStatusText');
+    bar.hidden = !S.board.available;
+    addBtn.hidden = !S.board.available;
+    localBtn.hidden = !S.board.available;
+    st.classList.toggle('online', S.board.available);
+    stTxt.textContent = t(S.board.available ? 'onlineReady' : 'offline');
+    if (!S.board.available) return;
+    $('boardRefreshBtn').classList.toggle('spinning', S.board.scanning);
+    $('boardRefreshBtn').disabled = S.board.scanning;
+    localBtn.classList.toggle('active', S.board.activeId === null);
+    pills.replaceChildren();
+    if (S.board.scanning && !S.board.boards.length) {
+      pills.append(el('span', { class: 'board-pill-empty', text: t('boardScanning') }));
+    } else if (!S.board.boards.length) {
+      pills.append(el('span', { class: 'board-pill-empty', text: t('boardNoneFound') }));
+    } else {
+      for (const b of S.board.boards) {
+        const nm = boardDisplayName(b);
+        const cntText = b.online ? t('boardCountUnit', { n: b.sessionCount || 0 }) : t('boardOffline');
+        const tip = [nm, b.baseUrl, b.hostname && b.hostname !== b.host ? b.hostname : '', b.latencyMs != null ? b.latencyMs + 'ms' : ''].filter(Boolean).join(' · ');
+        const btn = el('button', {
+          type: 'button',
+          class: 'board-pill' + (S.board.activeId === b.id ? ' active' : '') + (b.online ? '' : ' offline'),
+          title: tip,
+          attrs: { role: 'tab', 'aria-selected': String(S.board.activeId === b.id) },
+          on: { click: () => selectBoard(b.id) }
+        }, el('span', { class: 'b-dot' }), el('span', { text: nm }), el('span', { class: 'b-cnt', text: cntText }));
+        pills.append(btn);
+      }
+    }
+    renderManualBoardList();
+  }
+
+  function renderManualBoardList() {
+    const box = $('boardManualList');
+    if (!box) return;
+    const manuals = S.board.boards.filter(b => b.manual);
+    if (!manuals.length) { box.hidden = true; box.replaceChildren(); return; }
+    box.hidden = false;
+    box.replaceChildren(
+      el('div', { class: 'board-manual-title', text: t('boardSavedList') }),
+      ...manuals.map(b => el('div', { class: 'board-manual-row' },
+        el('div', { class: 'b-meta' }, el('strong', { text: boardDisplayName(b) }), el('small', { text: b.baseUrl + (b.online ? '' : ' · ' + t('boardOffline')) })),
+        el('button', { type: 'button', class: 'btn quiet', text: t('boardRemove'), on: { click: () => removeManualBoard(b.id) } })
+      ))
+    );
+  }
+
+  async function refreshBoards(force = false, { autoPick = false } = {}) {
+    if (!S.board.available || S.board.scanning) return;
+    S.board.scanning = true;
+    renderBoardBar();
+    try {
+      const r = await fetch(S.board.apiBase + '/api/boards' + (force ? '?refresh=1' : ''), { cache: 'no-store' });
+      const data = r.ok ? await r.json() : null;
+      if (data?.ok && Array.isArray(data.boards)) {
+        S.board.boards = data.boards;
+        if (S.board.activeId && !S.board.boards.some(b => b.id === S.board.activeId)) {
+          S.board.activeId = null;
+          S.board.sessions = [];
+        }
+        if (autoPick && S.board.activeId === null && !S.session) {
+          const best = S.board.boards.find(b => b.online && b.sessionCount > 0) || S.board.boards.find(b => b.online);
+          if (best) {
+            S.board.scanning = false;
+            renderBoardBar();
+            await selectBoard(best.id, { force: false });
+            return;
+          }
+        }
+        if (S.board.activeId) {
+          const cur = activeBoardObj();
+          if (cur?.online && force) await loadBoardSessions(cur, true);
+        }
+      }
+    } catch {}
+    finally {
+      S.board.scanning = false;
+      renderBoardBar();
+      renderSidebar();
+    }
+  }
+
+  async function loadBoardSessions(board, force = false) {
+    if (!board) return;
+    const cached = S.board.cache.get(board.id);
+    if (!force && cached && (Date.now() - cached.at < 15000)) {
+      S.board.sessions = cached.sessions;
+      S.board.loadingSessions = false;
+      S.board.error = null;
+      renderSidebar();
+      return;
+    }
+    const gen = ++S.board.reqGen;
+    S.board.loadingSessions = true;
+    S.board.error = null;
+    renderSidebar();
+    try {
+      const r = await fetch(`${S.board.apiBase}/api/boards/${encodeURIComponent(board.id)}/sessions`, { cache: 'no-store' });
+      const data = await r.json().catch(() => ({}));
+      if (gen !== S.board.reqGen || S.board.activeId !== board.id) return;
+      if (!r.ok || !data.ok) throw new Error(data.error || 'HTTP ' + r.status);
+      const list = Array.isArray(data.sessions) ? data.sessions : [];
+      S.board.sessions = list;
+      board.sessionCount = Number.isFinite(Number(data.total)) ? Number(data.total) : list.length;
+      S.board.cache.set(board.id, { sessions: list, at: Date.now() });
+      renderBoardBar();
+    } catch (e) {
+      if (gen !== S.board.reqGen || S.board.activeId !== board.id) return;
+      S.board.sessions = [];
+      S.board.error = e.message || String(e);
+      toast(t('boardSessionLoadFail', { reason: S.board.error }), true);
+    } finally {
+      if (gen === S.board.reqGen) { S.board.loadingSessions = false; renderSidebar(); }
+    }
+  }
+
+  async function selectBoard(boardId, { force = false } = {}) {
+    if (boardId === null) {
+      S.board.activeId = null;
+      S.board.error = null;
+      renderBoardBar();
+      renderSidebar();
+      return;
+    }
+    const board = S.board.boards.find(b => b.id === boardId);
+    if (!board) return;
+    S.board.activeId = board.id;
+    $('searchInput').value = '';
+    renderBoardBar();
+    await loadBoardSessions(board, force);
+  }
+
+  async function removeManualBoard(boardId) {
+    try {
+      await fetch(`${S.board.apiBase}/api/boards/manual/${encodeURIComponent(boardId)}`, { method: 'DELETE' });
+      S.board.boards = S.board.boards.filter(b => b.id !== boardId);
+      S.board.cache.delete(boardId);
+      if (S.board.activeId === boardId) { S.board.activeId = null; S.board.sessions = []; }
+      renderBoardBar();
+      renderSidebar();
+      toast(t('boardRemoved'));
+    } catch {}
+  }
+
+  async function openOnlineSession(board, summary) {
+    if (!board || !summary || S.busy) return;
+    const sessionId = summary.session_id || summary.episode_id;
+    const cacheKey = `${board.id}/${sessionId}`;
+    const cached = S.board.openCache.get(cacheKey);
+    if (cached && cached === S.session) return;
+    if (cached && !cached.lazy) { selectSession(cached, true); return; }
+
+    S.busy = true; pause(); $('loading').hidden = false; loadProgress(sessionId, 0.15);
+    try {
+      const base = `${S.board.apiBase}/api/boards/${encodeURIComponent(board.id)}/sessions/${encodeURIComponent(sessionId)}`;
+      const br = await fetch(`${base}/bundle`, { cache: 'no-store' });
+      const bundle = await br.json().catch(() => ({}));
+      if (!br.ok || !bundle.ok) throw new Error(bundle.error || 'HTTP ' + br.status);
+      loadProgress(sessionId, 0.55);
+
+      let manifestBlob = null;
+      if (bundle.manifestAvailable) {
+        try {
+          const mr = await fetch(`${base}/manifest`, { cache: 'no-store' });
+          if (mr.ok) manifestBlob = await mr.blob();
+        } catch {}
+      }
+      loadProgress(sessionId, 0.8);
+
+      const detail = bundle.detail || summary;
+      const meta = bundle.meta || null;
+      const info = bundle.info || null;
+      const sealed = bundle.sealed || null;
+      const calib = bundle.calib || null;
+      const m3 = C.parseSessionMeta(meta, info, sealed, calib);
+      if (m3.validForTraining == null && typeof detail.valid_for_training === 'boolean') m3.validForTraining = detail.valid_for_training;
+      if (!m3.triggerHz && detail.trigger_hz) m3.triggerHz = detail.trigger_hz;
+      if (!m3.outputFps && detail.output_fps) m3.outputFps = detail.output_fps;
+      if (!m3.cadence && m3.triggerHz && m3.outputFps) m3.cadence = `${m3.triggerHz}→${m3.outputFps}`;
+      if (!m3.qualityLabels.length && Array.isArray(detail.qc_labels)) m3.qualityLabels = detail.qc_labels;
+
+      const rawCams = Array.isArray(detail.cameras) ? detail.cameras : [];
+      const playableCams = rawCams.filter(c => (c.size_bytes || 0) > 0 || (c.encoded_frames || 0) > 0 || (c.mp4_frames || 0) > 0 || (c.media_samples || 0) > 0);
+      const camList = (playableCams.length ? playableCams : rawCams).slice().sort((a, b) => (C.resolveRole(a.role)?.order ?? 99) - (C.resolveRole(b.role)?.order ?? 99) || String(a.role).localeCompare(String(b.role)));
+
+      const channels = camList.map(cam => {
+        const key = cam.role;
+        const sp = C.resolveRole(key);
+        const mc = m3.cameras[key] || (sp && (m3.cameras[sp.role] || m3.cameras[sp.channel])) || {};
+        return {
+          key,
+          dir: 'observation.image.' + key,
+          blob: null,
+          segments: null,
+          remoteUrl: `${base}/videos/${encodeURIComponent(key)}`,
+          remoteIndexUrl: `${base}/videos/${encodeURIComponent(key)}/index`,
+          remoteBoard: { boardId: board.id, sessionId, role: key },
+          sizeBytes: cam.size_bytes || 0,
+          group: sp ? sp.group : (/tactile/i.test(key) ? 'tactile' : 'main'),
+          hz: cam.encoded_fps || cam.mp4_fps || cam.media_fps || mc.hz || detail.output_fps || 30,
+          rawHz: cam.raw_fps || mc.rawHz || detail.trigger_hz || null,
+          frames: cam.encoded_frames || cam.mp4_frames || cam.media_samples || mc.frames || null,
+          ptsOffsetMs: cam.pts_offset_ms ?? mc.ptsOffsetMs ?? null,
+          required: cam.required ?? mc.required ?? true,
+          width: 0, height: 0,
+          duration: cam.media_duration_s || detail.duration_s || 0,
+          timing: null, rawTiming: null, force: null,
+          offset: 0, url: null, video: null, rightVideo: null
+        };
+      });
+
+      const refFps = detail.output_fps || m3.outputFps || channels[0]?.hz || 30;
+      const reference = channels[0] || { key: 'pose', hz: refFps, offset: 0, frames: 0, timing: null };
+      const bName = boardDisplayName(board);
+      const title = [meta?.task_title, meta?.task, info?.session_id, detail.episode_id, sessionId].find(v => typeof v === 'string' && v.trim()) || sessionId;
+      const session = {
+        source: `${bName} · ${sessionId}`,
+        title,
+        meta: meta || info || detail,
+        info: info || detail,
+        sealed,
+        m3,
+        schema: { version: 5, unit: 'ms' },
+        malformed: 0,
+        channels,
+        alignment: { mode: 'session', clock: 'session', origin: 0, alignedCount: channels.length, totalCount: channels.length, fallbackCount: 0, legacyNsCount: 0, spread: 0 },
+        reference,
+        fps: refFps,
+        signals: [],
+        _paths: [],
+        _files: new Map(),
+        _tsNames: new Set(),
+        _csvDone: true,
+        manifest: manifestBlob,
+        csvPoseDataset: null,
+        identity: sessionId,
+        remote: {
+          boardId: board.id,
+          boardLabel: bName,
+          boardUrl: board.baseUrl,
+          sessionId,
+          datasetStatus: detail.dataset_status || summary.dataset_status || 'ready',
+          tarSizeBytes: detail.tar_size_bytes ?? summary.tar_size_bytes ?? null,
+          tarUrl: `${base}/export.tar`
+        },
+        time: 0,
+        loop: { a: null, b: null, enabled: false },
+        filter: 'all',
+        custom: new Set(channels.map(c => c.key)),
+        columns: 0,
+        split: false,
+        chartMode: 'timing',
+        track: { timing: 0, signal: 0 }
+      };
+      if (manifestBlob) await scanEpisode(session);
+      S.board.openCache.set(cacheKey, session);
+      selectSession(session, true);
+    } catch (e) {
+      toast(t('boardOpenFail', { reason: e.message || String(e) }), true);
+    } finally {
+      S.busy = false; $('loading').hidden = true;
+    }
+  }
+
+  async function initBoards() {
+    try {
+      const ac = new AbortController();
+      const tm = setTimeout(() => ac.abort(), 1600);
+      const r = await fetch(S.board.apiBase + '/api/boards/ping', { cache: 'no-store', signal: ac.signal });
+      clearTimeout(tm);
+      if (r.ok) {
+        const j = await r.json().catch(() => null);
+        if (j?.ok) {
+          S.board.available = true;
+          renderBoardBar();
+          await refreshBoards(false, { autoPick: true });
+          return;
+        }
+      }
+    } catch {}
+    S.board.available = false;
+    renderBoardBar();
+  }
+
   /* ── Sidebar & 3588 QA Strip ───────────────────────────────────────────── */
   function renderSidebar() {
     const q = $('searchInput').value.toLocaleLowerCase().trim(), list = $('recordings');
+    const onlineBoard = S.board.available && S.board.activeId ? activeBoardObj() : null;
+    $('boardSortSelect').hidden = !onlineBoard;
+    $('qaFilters').hidden = !!onlineBoard;
+    $('qaBatchBtn').hidden = !!onlineBoard;
+
+    if (onlineBoard) {
+      $('sideTitle').textContent = t('boardSessionsTitle', { name: boardDisplayName(onlineBoard) });
+      $('recordingCount').textContent = S.board.sessions.length;
+      $('searchInput').disabled = !S.board.sessions.length;
+      list.replaceChildren();
+      if (S.board.loadingSessions) {
+        list.append(el('p', { class: 'sidebar-empty', text: t('boardLoadingSessions') }));
+        return;
+      }
+      if (S.board.error) {
+        list.append(el('p', { class: 'sidebar-empty', text: t('boardSessionLoadFail', { reason: S.board.error }) }));
+        return;
+      }
+      const items = S.board.sessions.filter(ep => {
+        if (!q) return true;
+        return `${ep.session_id || ''} ${ep.episode_id || ''} ${ep.started_at || ''}`.toLocaleLowerCase().includes(q);
+      });
+      items.sort((a, b) => {
+        if (S.board.sort === 'duration') return (b.duration_s || 0) - (a.duration_s || 0);
+        const ta = Date.parse(a.started_at || '') || 0, tb = Date.parse(b.started_at || '') || 0;
+        if (ta !== tb) return S.board.sort === 'oldest' ? ta - tb : tb - ta;
+        return S.board.sort === 'oldest'
+          ? String(a.session_id || '').localeCompare(String(b.session_id || ''))
+          : String(b.session_id || '').localeCompare(String(a.session_id || ''));
+      });
+      for (const ep of items) {
+        const sid = ep.session_id || ep.episode_id || '';
+        const disp = ep.episode_id || sid;
+        const active = S.session?.remote?.boardId === onlineBoard.id && S.session?.remote?.sessionId === sid;
+        const opened = S.board.openCache.get(`${onlineBoard.id}/${sid}`);
+        const totalFilled = Array.isArray(ep.cameras) ? ep.cameras.reduce((sum, c) => sum + (Number(c.filled_frames) || 0), 0) : 0;
+        const sub = [fmtBoardTime(ep.started_at), fmtBoardDuration(ep.duration_s)].filter(Boolean).join(' · ');
+        const badges = [];
+        if (ep.dataset_status === 'projecting' || ep.dataset_status === 'projection_pending') badges.push(el('span', { class: 'recording-badge warn', text: t('boardProjecting') }));
+        else if (ep.dataset_status && ep.dataset_status !== 'ready') badges.push(el('span', { class: 'recording-badge', text: t('boardIncomplete') }));
+        else if (ep.valid_for_training === true) badges.push(el('span', { class: 'recording-badge good', text: '✓ ' + t('qaStateNormal') }));
+        else if (ep.valid_for_training === false) badges.push(el('span', { class: 'recording-badge fail', text: t('qaTrainNo') }));
+        if (totalFilled > 0) badges.push(el('span', { class: 'recording-badge warn', text: t('boardFilled', { n: totalFilled }) }));
+        const g = opened?.qa?.grade;
+        const cnt = el('span', { class: 'recording-count count', text: g || String(ep.camera_count || ep.cameras?.length || 0), dataset: g ? { grade: g } : null });
+        list.append(el('button', {
+          class: 'recording',
+          title: `${disp}${sub ? ' · ' + sub : ''}`,
+          attrs: active ? { 'aria-current': 'true' } : null,
+          on: { click: () => { openOnlineSession(onlineBoard, ep); if (matchMedia('(max-width:760px)').matches) setSidebar(false); } }
+        },
+        el('span', { class: 'recording-icon', html: icon('video') }),
+        el('span', { class: 'recording-copy' },
+          el('strong', { text: disp }),
+          sub ? el('small', { text: sub }) : null,
+          badges.length ? el('span', { class: 'recording-badges' }, ...badges) : null
+        ), cnt));
+      }
+      if (!list.children.length) list.append(el('p', { class: 'sidebar-empty', text: t(S.board.sessions.length ? 'noMatches' : 'boardNoSessions') }));
+      return;
+    }
+
+    $('sideTitle').textContent = t('sessions');
     $('recordingCount').textContent = S.sessions.length; $('searchInput').disabled = !S.sessions.length; list.replaceChildren();
     for (const s of S.sessions) {
       const okF = S.qaFilter === 'all' || (S.qaFilter === 'normal' ? s.qa?.grade === 'PASS' : S.qaFilter === 'issues' ? (s.qaError || s.qa?.grade === 'WARN' || s.qa?.grade === 'FAIL') : s.annotation?.mark === 'review');
@@ -482,8 +866,14 @@
     });
     v.addEventListener('loadeddata', () => { if (S.session?.split && isOverview(ch)) drawStereoMirrors(ch); });
     v.addEventListener('seeked', () => { if (S.session?.split && isOverview(ch)) drawStereoMirrors(ch); });
-    v.addEventListener('error', () => { if (v.getAttribute('src') && !v._err) { v._err = true; syncMedia(); } });
-    v.src = ch.url; return v;
+    v.addEventListener('error', () => { if (v._mse?.isFallingBack?.()) return; if (v.getAttribute('src') && !v._err) { v._err = true; syncMedia(); } });
+    if (ch.remoteUrl) v.crossOrigin = 'anonymous';
+    if (ch.remoteUrl && ch.remoteIndexUrl && window.NeoteMsePlayer) {
+      v._mse = window.NeoteMsePlayer.attach(v, ch.remoteUrl, ch.remoteIndexUrl, { initialTime: Math.max(0, localTime(ch, S.time, null)) });
+    } else {
+      v.src = ch.url;
+    }
+    return v;
   }
   const orientTile = tl => {
     const tr = tfOf(tl.channel.key);
@@ -707,8 +1097,10 @@
   }
   async function attachFrameEngine(s) {
     if (!S.frameEngine) return;
+    const localChannels = s.channels.filter(ch => ch.blob);
+    if (!localChannels.length) return;
     const gen = ++S.attachGen;
-    await Promise.allSettled(s.channels.map(ch =>
+    await Promise.allSettled(localChannels.map(ch =>
       S.frameEngine.attach(ch.key, ch.blob, null, { maxDecodeWidth: isOverview(ch) ? 1280 : ch.group === 'main' ? 1280 : 640 })
     ));
     if (gen !== S.attachGen || S.session !== s) return;
@@ -1519,7 +1911,7 @@
     $$('[data-placeholder]').forEach(n => { n.placeholder = t(n.dataset.placeholder); });
     $('langBtn').textContent = prefs.lang === 'zh' ? 'EN' : '中文';
     S.tr.en = null; S.tr.act = S.tr.frame = S.tr.title = S.tr.cur = S.tr.focus = ''; S.inspPool = null;
-    renderSidebar(); renderTransport(); renderRecentWelcome();
+    renderBoardBar(); renderSidebar(); renderTransport(); renderRecentWelcome();
     if (S.session) { renderChecks(); renderCards(); renderQa(); if (S.view === 'analysis') renderAnalysis(); updateInspector({ ...clock.current, exact: true }); }
     emit('locale');
   }
@@ -1584,6 +1976,11 @@
   const clicks = {
     openTarBtn: openTarPicker, welcomeTarBtn: openTarPicker,
     openFolderBtn: openFolderPicker, welcomeFolderBtn: openFolderPicker,
+    boardRefreshBtn: () => refreshBoards(true),
+    boardLocalBtn: () => selectBoard(null),
+    boardAddBtn: () => { $('boardHostInput').value = ''; $('boardAliasInput').value = ''; renderManualBoardList(); $('boardConnectDialog').showModal(); $('boardHostInput').focus(); },
+    boardConnectClose: () => $('boardConnectDialog').close(),
+    localStatus: () => { if (!S.board.available) toast(t('boardStartHint')); else refreshBoards(true); },
     collapseBtn: () => setSidebar($('app').classList.contains('sidebar-closed')),
     langBtn: () => { prefs.lang = prefs.lang === 'zh' ? 'en' : 'zh'; C.storeSet('rdv.lang', prefs.lang); localize(); },
     themeBtn: () => { prefs.theme = prefs.theme === 'light' ? 'dark' : 'light'; C.storeSet('rdv.theme', prefs.theme); updateTheme(); if (S.view === 'analysis') renderLegacyTracks(); },
@@ -1605,7 +2002,10 @@
     qaInspectorBtn: toggleInspector, qaInspectorClose: toggleInspector,
     qaThresholdBtn: () => { fillThr(); $('qaThresholdDialog').showModal(); }, qaThresholdClose: () => $('qaThresholdDialog').close(), qaResetBtn: () => fillThr(M.defaults),
     focusClose: closeFocus, helpBtn: () => $('helpDialog').showModal(), helpClose: () => $('helpDialog').close(),
-    removeSessionBtn: () => { const i = S.sessions.indexOf(S.session); if (i < 0) return; const [rem] = S.sessions.splice(i, 1); if (rem?.persistId) sessionStore.remove(rem.persistId); const nx = S.sessions[i] || S.sessions[i - 1]; if (!nx || nx.lazy) selectSession(null); if (nx) openEpisode(nx); schedulePersistState(); },
+    removeSessionBtn: () => {
+      if (S.session?.remote) { selectSession(null); return; }
+      const i = S.sessions.indexOf(S.session); if (i < 0) return; const [rem] = S.sessions.splice(i, 1); if (rem?.persistId) sessionStore.remove(rem.persistId); const nx = S.sessions[i] || S.sessions[i - 1]; if (!nx || nx.lazy) selectSession(null); if (nx) openEpisode(nx); schedulePersistState();
+    },
     qaCopyBtn: async () => {
       const f = clock.current, raw = clock.raw(); if (!raw) return;
       const rep = (S.session?.title || '') + ' · #' + f.data.frameIndex[f.index] + ' · ' + timeText(M.mediaTime(f.data, f.index), 3) + '\n' + (reasonText(f.data.frameAnomalyBitmask[f.index]) || '—') + '\n\n' + JSON.stringify(raw, null, 2);
@@ -1652,6 +2052,37 @@
   $('folderInput').addEventListener('change', e => pickFolder(e, false));
   $('batchFolderInput').addEventListener('change', e => pickFolder(e, true));
   $('searchInput').addEventListener('input', renderSidebar);
+  $('boardSortSelect').addEventListener('change', e => { S.board.sort = e.target.value; renderSidebar(); });
+  $('boardConnectForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const host = $('boardHostInput').value.trim(), alias = $('boardAliasInput').value.trim();
+    if (!host) return;
+    const btn = $('boardConnectSubmit'); btn.disabled = true;
+    try {
+      const r = await fetch(S.board.apiBase + '/api/boards/manual', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host, alias })
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) throw new Error(data.error || 'HTTP ' + r.status);
+      const b = data.board;
+      S.board.boards = S.board.boards.filter(x => x.id !== b.id);
+      S.board.boards.push(b);
+      S.board.boards.sort((a, c) => (a.boardNum ?? 9999) - (c.boardNum ?? 9999) || a.label.localeCompare(c.label, 'zh-CN'));
+      $('boardConnectDialog').close();
+      renderBoardBar();
+      if (b.online) {
+        toast(t('boardConnected', { name: boardDisplayName(b), n: b.sessionCount || 0 }));
+        await selectBoard(b.id, { force: true });
+      } else {
+        toast(t('boardAddedOffline', { name: boardDisplayName(b) }), true);
+      }
+    } catch (err) {
+      toast(err.message || String(err), true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $('qaFilters').addEventListener('click', e => { const b = e.target.closest('[data-qa-filter]'); if (!b) return; S.qaFilter = b.dataset.qaFilter; $$('button', $('qaFilters')).forEach(x => setPressed(x, x === b)); renderSidebar(); });
   $('qaMarks').addEventListener('click', e => { const b = e.target.closest('[data-qa-mark]'); if (b && S.session) setMark(S.session, S.session.annotation?.mark === b.dataset.qaMark ? '' : b.dataset.qaMark); });
   $$('[data-view]').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
@@ -1775,5 +2206,5 @@
   });
 
   setSidebar(!narrow.matches); $('layoutSelect').value = prefs.layout; $('syncMode').value = prefs.sync;
-  setPressed($('qaOsdBtn'), prefs.osd); applyBoost(); updateTheme(); localize(); restoreSessions();
+  setPressed($('qaOsdBtn'), prefs.osd); applyBoost(); updateTheme(); localize(); restoreSessions().then(() => initBoards());
 })();

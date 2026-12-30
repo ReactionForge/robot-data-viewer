@@ -12,6 +12,7 @@
 6. **触觉三维力解析与同步曲线（20/30N 模型）**：
    - **纯离线查看**：自动读取各触觉通道目录下已有的 `force.csv` / `force_best4.csv` / `video_best4.csv`，在 uPlot 联动区新增「触觉力 (N)」曲线（支持切换 `Fz / |Shear| / Fx / Fy`）、画面实时角标与 `D` 键单帧检视。
    - **本地一键推理**：运行 `npm start` 启动本地服务后，在触觉工具栏选择模型（`best4` / `best20`）并点击「解析触觉力」，通过 `tools/serve.mjs` 桥接 `tools/tactile_infer/infer_bridge.py` 逐路计算并自动缓存至 IndexedDB，支持复用当前选定的静帧基准、单路镜像/旋转设置及一键导出对齐 CSV。需准备含 `torch`、`torchvision`、`opencv-python`、`PyYAML` 的 Python 环境（优先自动探测 `tools/tactile_infer/.venv` 或环境变量 `TACTILE_PYTHON`）。
+7. **3588 局域网在线直连查看**：运行 `启动工作台.bat` 或 `npm start` 后，页头自动通过 mDNS（`_neoteai._tcp.local.`）+ 局域网扫描 + 节点互发现探测在线 RK3588 板卡（如 `69号板`、`201号板`），并支持「+ 手动连IP」持久化保存与「本地文件」一键切换。点击板卡即可浏览会话列表（支持搜索与按时间/时长排序），点击会话无需整包下载即可通过 HTTP Range 流式同步回放 7 路视频、流式提取帧清单与元数据并完整复用硬件时钟质检、uPlot 曲线、3D 双臂轨迹、单帧检视、触觉力推理与一键下载 TAR。直接双击 `index.html` 仍可纯离线使用。
 
 ## 快捷键
 
